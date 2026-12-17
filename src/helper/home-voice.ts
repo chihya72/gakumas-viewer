@@ -1,5 +1,11 @@
 import Papa from 'papaparse'
 
+export const voiceScenes = {
+  home: '主页', dearness: '亲密度主页', costume: '换装', schedule: '培育日程', login: '登录奖励',
+} as const
+export type VoiceScene = keyof typeof voiceScenes
+export const sceneKeys = Object.keys(voiceScenes) as VoiceScene[]
+
 export interface HomeVoice {
   voiceAssetId: string
   characterCode: string
@@ -8,6 +14,8 @@ export interface HomeVoice {
   wav: string
   ja: string
   zh: string
+  scenes?: VoiceScene[]
+  audio_missing?: boolean
   asr_error?: string
   asr_review?: string[]
   ja_origin?: string
@@ -56,10 +64,42 @@ export function safeAcbPath(path: string): string {
   return normalized
 }
 
-export function homeVoiceStatus(row: HomeVoice): 'ai_review' | 'pending' | 'reviewed' {
+export function scenesFor(row: HomeVoice): VoiceScene[] {
+  // The previous catalog only contained homepage recordings.
+  if (!row.scenes) return ['home']
+  return sceneKeys.filter((scene) => row.scenes?.includes(scene))
+}
+
+export function sceneProgress(rows: HomeVoice[]) {
+  return (['all', ...sceneKeys] as const).map((key) => {
+    const items = key === 'all' ? rows : rows.filter((row) => scenesFor(row).includes(key))
+    const translated = items.filter((row) => row.zh.trim())
+    return {
+      key, label: key === 'all' ? '全部场景' : voiceScenes[key], total: items.length,
+      translated: translated.length, reviewed: translated.filter((row) => row.reviewed).length,
+      untranslated: items.length - translated.length,
+    }
+  })
+}
+
+export function homeVoiceStatus(row: HomeVoice) {
+  if (row.audio_missing) return 'missing'
+  if (!row.ja.trim() || row.asr_error) return 'asr'
   if (row.reviewed) return 'reviewed'
-  if (!row.ja.trim() || row.asr_error || row.asr_review?.length) return 'ai_review'
+  if (row.asr_review?.length) return 'ai_review'
+  if (!row.zh.trim()) return 'untranslated'
   return 'pending'
+}
+
+export const statusLabels = {
+  all: '全部状态', untranslated: '未翻译', missing: '待音源', asr: '待识别',
+  ai_review: 'AI 识别待复核', pending: '待校对', reviewed: '已校对',
+}
+export type VoiceFilter = keyof typeof statusLabels
+
+export function matchesVoiceStatus(row: HomeVoice, state: VoiceFilter) {
+  if (state === 'untranslated') return !row.zh.trim()
+  return state === 'all' || state === homeVoiceStatus(row)
 }
 
 export function escapeVoiceNewlines(text: string): string {
@@ -154,7 +194,8 @@ export function bilingualCsv(rows: HomeVoice[]): string {
   }) + '\r\n'
 }
 
-export function voiceTextFiles(rows: HomeVoice[], ui: Record<string, unknown>) {
+export function voiceTextFiles(rows: HomeVoice[], ui: Record<string, unknown>,
+  previous: { voiceAssetId: string }[] | Record<string, string> = []) {
   const stringify = (value: unknown) => JSON.stringify(value, null, 2) + '\n'
   const bilingual = rows.map(({ voiceAssetId, speaker, ja, zh }) => ({ voiceAssetId, speaker, ja, zh }))
   const files = [
@@ -162,12 +203,15 @@ export function voiceTextFiles(rows: HomeVoice[], ui: Record<string, unknown>) {
     { path: 'exports/home_voice_bilingual.json', content: stringify(bilingual) },
     { path: 'exports/home_voice_bilingual.csv', content: bilingualCsv(rows) },
   ]
-  if (rows.every((row) => row.zh.trim())) {
+  const ready = rows.filter((row) => row.zh.trim())
+  const ids = new Set(ready.map((row) => row.voiceAssetId))
+  const existing = Array.isArray(previous) ? previous.map((s) => s.voiceAssetId) : Object.keys(previous)
+  if (ready.length && existing.every((id) => ids.has(id))) {
     files.push({ path: 'exports/home_voice_subtitles.json', content: stringify({
       enabled: ui.enabled ?? true, showCueWhenMissing: ui.showCueWhenMissing ?? false,
       leftOffset: 40, minBubbleWidth: 296, bubbleWidth: 520,
       fontSize: ui.fontSize ?? 32, textPadding: [40, 40],
-      subtitles: rows.map(({ voiceAssetId, zh }) => ({ voiceAssetId, text: zh })),
+      subtitles: ready.map(({ voiceAssetId, zh }) => ({ voiceAssetId, text: zh })),
     }) })
   }
   return files
@@ -205,7 +249,8 @@ export async function saveGithubVoices(source: VoiceSource, edits: VoiceEdits, w
     return JSON.parse(new TextDecoder().decode(bytes))
   }
   const rows = mergeVoiceEdits(parseVoices(await json('data/voices.json')), edits)
-  const files = voiceTextFiles(rows, await json('data/subtitle_ui.json'))
+  const previous = rows.some((row) => !row.zh.trim()) ? await json('exports/home_voice_subtitles.json') : undefined
+  const files = voiceTextFiles(rows, await json('data/subtitle_ui.json'), previous?.subtitles)
   const tree = []
   for (const file of files) {
     const { data } = await wrapper.request('POST /repos/{owner}/{repo}/git/blobs', {
@@ -217,7 +262,7 @@ export async function saveGithubVoices(source: VoiceSource, edits: VoiceEdits, w
     ...target, base_tree: commit.tree.sha, tree, headers,
   })
   const { data: newCommit } = await wrapper.request('POST /repos/{owner}/{repo}/git/commits', {
-    ...target, tree: newTree.sha, parents: [head], message: `校对主页语音 ${Object.keys(edits).length} 条`, headers,
+    ...target, tree: newTree.sha, parents: [head], message: `校对气泡语音 ${Object.keys(edits).length} 条`, headers,
   })
   await wrapper.request('PATCH /repos/{owner}/{repo}/git/refs/{ref}', {
     ...target, ref: `heads/${target.branch}`, sha: newCommit.sha, force: false, headers,
