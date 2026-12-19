@@ -10,11 +10,13 @@
 import { parseGithubBlobUrl } from './path'
 import { extractInfoFromCsvText, setCsvTranslator } from './csv'
 import { storyKind } from './document-filter'
+import { readBranchHead, type WorkFile, type BranchHead } from './work-git'
 
 export const WORK_OWNER = import.meta.env.VITE_WORK_OWNER || 'chihya72'
 export const WORK_REPO =
   import.meta.env.VITE_WORK_REPO || 'gakumas-translation-work'
 export const WORK_BRANCH = import.meta.env.VITE_WORK_BRANCH || 'main'
+const workTarget = { owner: WORK_OWNER, repo: WORK_REPO, branch: WORK_BRANCH }
 
 export const STATES = ['待认领', '进行中', '完成'] as const
 export type TrackState = (typeof STATES)[number]
@@ -99,6 +101,7 @@ export async function fileCommitTime(
       {
         owner: WORK_OWNER,
         repo: WORK_REPO,
+        sha: WORK_BRANCH,
         path,
         per_page: 1,
         _cb: Date.now(),
@@ -190,20 +193,21 @@ export function sortBySourceCommitTime(a: DocTask, b: DocTask) {
 // 入库时间清单：一次 raw 请求换掉几百次 commit 查询。
 // 清单缺失或缺项时自动退回逐个查，所以它只是加速器，不是必需品。
 export const SOURCE_TIMES_PATH = 'source_times.json'
-let sourceTimesLoaded = false
+let sourceTimesRequest: Promise<void> | undefined
 
-export async function loadSourceTimes(): Promise<void> {
-  if (sourceTimesLoaded) return
-  sourceTimesLoaded = true
-  try {
-    const res = await fetch(workRawUrl(SOURCE_TIMES_PATH))
-    if (!res.ok) return
-    Object.entries((await res.json()) as Record<string, string>).forEach(
-      ([title, iso]) => putCachedTime(`src:${title}`, String(iso || ''))
-    )
-  } catch {
-    // 清单不存在就当没有，逐个查
-  }
+// 多个列表同时打开时共同等待清单，避免第二个页面为每一行重新查询。
+export function loadSourceTimes(): Promise<void> {
+  return sourceTimesRequest ??= fetch(workRawUrl(SOURCE_TIMES_PATH))
+    .then(async (res) => {
+      if (!res.ok) {
+        sourceTimesRequest = undefined
+        return
+      }
+      Object.entries((await res.json()) as Record<string, string>).forEach(
+        ([title, iso]) => putCachedTime(`src:${title}`, String(iso || ''))
+      )
+    })
+    .catch(() => { sourceTimesRequest = undefined })
 }
 
 // 管理页手动触发：把当前所有文件的入库时间写成清单，和远端已有内容合并
@@ -331,48 +335,53 @@ export async function aiCompleteTranslation(
   me: string,
   displayName = ''
 ): Promise<void> {
-  const issue = await wrapper.getIssue(WORK_OWNER, WORK_REPO, doc.number)
-  const tr = parseTrack(issue.body, 'tr')
+  const [issue, head] = await Promise.all([
+    wrapper.getIssue(WORK_OWNER, WORK_REPO, doc.number),
+    readBranchHead(wrapper, workTarget),
+  ])
   const pr = parseTrack(issue.body, 'pr')
-  if (tr.user || tr.state !== '待认领' || !sameWorkUser(pr.user, me)) {
+  if (!canClaim(issue, 'tr') || !sameWorkUser(pr.user, me)) {
     throw new Error(
       '只有已认领校对、且翻译无人认领时，校对本人才能采用 AI 机翻稿'
     )
   }
-  const src = await wrapper.getContent(
-    WORK_OWNER,
-    WORK_REPO,
-    WORK_BRANCH,
-    doc.aiPath,
-    true
-  )
-  const b64 = stampTranslator(src.content as string, displayName)
-  await wrapper.updateContent(
-    WORK_OWNER,
-    WORK_REPO,
-    WORK_BRANCH,
-    doc.translatedPath,
-    `一键完成翻译(AI) ${doc.translatedPath}`,
-    b64
-  )
-  await updateWorkRecord(
-    wrapper,
-    doc.translatedPath
-      .replace(/^translated_csv\//, '')
-      .replace(/\.csv$/, '')
-      .split('/')
-      .join('_'),
-    'tr',
-    me,
-    doc.translatedPath,
-    '完成',
-    true
-  )
-  const body = setTrackInBody(issue.body, 'tr', {
-    user: me,
-    state: '完成',
+  const current = docFromIssue(issue)
+  if (current.aiPath !== doc.aiPath || current.translatedPath !== doc.translatedPath)
+    throw new Error('工单文件路径已变更，请刷新工作台后重试')
+  const [src, record, operator] = await Promise.all([
+    wrapper.getContent(WORK_OWNER, WORK_REPO, head.sha, doc.aiPath),
+    fetchRecordForWrite(wrapper, issue.title, head.sha),
+    resolveOperator(wrapper, me, head.sha),
+  ])
+  const done = { user: me, state: '完成' } as const
+  if (record.direct_machine_proofread && record.translation?.state === '完成' &&
+      sameWorkUser(record.translation.operator_github, me)) {
+    // 上次成品和记录已写入，单独重试未同步的工单。
+    return applyTrack(wrapper, doc.number, 'tr', done)
+  }
+  if (record.translation?.state && record.translation.state !== '待认领')
+    throw new Error('翻译工序已变更，请刷新工作台后重试')
+  applyRecordTrack(record, {
+    role: 'tr', state: '完成', artifactPath: doc.translatedPath,
+    directMachine: true, operatorGithub: me, ...operator,
   })
-  await wrapper.updateIssue(WORK_OWNER, WORK_REPO, doc.number, { body })
+  await commitWorkFiles(
+    wrapper,
+    [
+      { path: doc.translatedPath, content: stampTranslator(src.content, displayName) },
+      {
+        path: `records/${issue.title}.json`,
+        content: utf8ToBase64(JSON.stringify(record, null, 2) + '\n'),
+      },
+    ],
+    `一键完成翻译(AI) ${doc.translatedPath}`,
+    head
+  )
+  try {
+    await applyTrack(wrapper, doc.number, 'tr', done)
+  } catch (e: any) {
+    throw new Error('机翻稿与记录已保存，工单状态同步失败，可重试：' + (e?.message || e))
+  }
 }
 
 // GMT+8 显示，如 07-08 23:45
@@ -569,10 +578,11 @@ export async function pushContentToSource(
 // 多文件一次提交到工作仓库；内容传 base64
 export async function commitWorkFiles(
   wrapper: any,
-  files: { path: string; content: string | null }[],
-  message: string
+  files: WorkFile[],
+  message: string,
+  head: BranchHead
 ): Promise<string> {
-  return wrapper.commitFiles(WORK_OWNER, WORK_REPO, WORK_BRANCH, message, files)
+  return wrapper.commitFiles(WORK_OWNER, WORK_REPO, WORK_BRANCH, message, files, 3, head)
 }
 
 export async function pushContentToWorkPath(
@@ -672,13 +682,14 @@ function base64ToUtf8(value: string): string {
 // GitHub login → 个人 ID / QQ 号。读的是仓库里的 users.json，不依赖前端已加载的映射
 export async function resolveOperator(
   wrapper: any,
-  operatorGithub: string
+  operatorGithub: string,
+  ref = WORK_BRANCH
 ): Promise<{ operatorQq: string; operatorId: string }> {
   try {
     const userFile = await wrapper.getContent(
       WORK_OWNER,
       WORK_REPO,
-      WORK_BRANCH,
+      ref,
       'users.json'
     )
     const all = JSON.parse(base64ToUtf8(userFile.content))
@@ -709,23 +720,28 @@ export const EMPTY_RECORD = (fileId: string) => ({
   artifacts: {} as Record<string, any>,
 })
 
-export async function fetchRecordForWrite(
+async function readRecord(
   wrapper: any,
-  fileId: string
-): Promise<any> {
+  fileId: string,
+  ref: string
+): Promise<{ record: any; sha?: string }> {
   try {
     const current = await wrapper.getContent(
       WORK_OWNER,
       WORK_REPO,
-      WORK_BRANCH,
+      ref,
       `records/${fileId}.json`,
-      true
+      ref === WORK_BRANCH
     )
-    return JSON.parse(base64ToUtf8(current.content))
+    return { record: JSON.parse(base64ToUtf8(current.content)), sha: current.sha }
   } catch (error: any) {
     if (error?.response?.status !== 404) throw error
-    return EMPTY_RECORD(fileId)
+    return { record: EMPTY_RECORD(fileId) }
   }
+}
+
+export async function fetchRecordForWrite(wrapper: any, fileId: string, ref = WORK_BRANCH) {
+  return (await readRecord(wrapper, fileId, ref)).record
 }
 
 // 就地更新记录的一条轨道与对应产物；返回是否触发「直接校对」（翻译轨归给校对者）。
@@ -746,7 +762,7 @@ export function applyRecordTrack(
 ): boolean {
   const { role, state, artifactPath, directMachine } = opts
   const directProofread =
-    role === 'pr' && record.direct_machine_proofread === true
+    role === 'pr' && state === '完成' && record.direct_machine_proofread === true
   const now = new Date().toISOString().replace(/\.\d+Z$/, 'Z')
   const key = role === 'tr' ? 'translation' : 'proofread'
   const artifactKey = role === 'tr' ? 'translation_csv' : 'proofread_csv'
@@ -800,39 +816,18 @@ export function applyRecordTrack(
   return directProofread
 }
 
-export async function updateWorkRecord(
-  wrapper: any,
-  fileId: string,
-  role: TrackKey,
-  operatorGithub: string,
-  artifactPath = '',
-  state: TrackState = '完成',
-  directMachine = false
-): Promise<boolean> {
-  const recordPath = `records/${fileId}.json`
-  const { operatorQq, operatorId } = await resolveOperator(
-    wrapper,
-    operatorGithub
-  )
-  const record = await fetchRecordForWrite(wrapper, fileId)
-  const directProofread = applyRecordTrack(record, {
-    role,
-    state,
-    artifactPath,
-    directMachine,
-    operatorQq,
-    operatorGithub,
-    operatorId,
+// 写回时只接受读取到的记录版本。若另一人抢先写入，让调用方刷新并重新合并。
+async function putRecord(
+  wrapper: any, title: string, record: any, sha: string | undefined, message: string
+) {
+  await wrapper.request('PUT /repos/{owner}/{repo}/contents/{path}', {
+    ...workTarget,
+    path: `records/${title}.json`,
+    message,
+    content: utf8ToBase64(JSON.stringify(record, null, 2) + '\n'),
+    sha,
+    headers: wrapper.headers,
   })
-  await wrapper.updateContent(
-    WORK_OWNER,
-    WORK_REPO,
-    WORK_BRANCH,
-    recordPath,
-    `${TRACK_LABEL[role]}${state}记录 ${fileId}`,
-    utf8ToBase64(JSON.stringify(record, null, 2) + '\n')
-  )
-  return directProofread
 }
 
 // 把两轨状态投影进记录 JSON。
@@ -845,21 +840,8 @@ export async function syncRecordTracks(
   tr: Track,
   pr: Track
 ): Promise<boolean> {
-  const recordPath = `records/${fileId}.json`
-  let record: any
-  try {
-    const current = await wrapper.getContent(
-      WORK_OWNER,
-      WORK_REPO,
-      WORK_BRANCH,
-      recordPath,
-      true
-    )
-    record = JSON.parse(base64ToUtf8(current.content))
-  } catch (error: any) {
-    if (error?.response?.status === 404) return false
-    throw error
-  }
+  const { record, sha } = await readRecord(wrapper, fileId, WORK_BRANCH)
+  if (!sha) return false
   const now = new Date().toISOString().replace(/\.\d+Z$/, 'Z')
   let changed = false
   for (const [key, track] of [
@@ -886,18 +868,19 @@ export async function syncRecordTracks(
   }
   if (!changed) return false
   record.github = { ...(record.github || {}), updated_at: now }
-  await wrapper.updateContent(
-    WORK_OWNER,
-    WORK_REPO,
-    WORK_BRANCH,
-    recordPath,
-    `同步工序状态 ${fileId}`,
-    utf8ToBase64(JSON.stringify(record, null, 2) + '\n')
-  )
+  await putRecord(wrapper, fileId, record, sha, `同步工序状态 ${fileId}`)
   return true
 }
 
 export class StaleRevisionError extends Error {}
+
+function checkRevision(role: TrackKey, expected: number, current: number) {
+  if (expected >= 0 && expected !== current)
+    throw new StaleRevisionError(
+      `该文件的${TRACK_LABEL[role]}已被他人更新（你打开时是第 ${expected} 版，` +
+        `现在是第 ${current} 版）。请重新打开加载最新内容，避免覆盖对方的成果。`
+    )
+}
 
 export function draftPath(
   sourcePath: string,
@@ -923,17 +906,19 @@ export async function saveDraft(
     sourcePath: string
     contentB64: string
     operatorGithub: string
+    baseRevision?: number
   }
 ): Promise<{ draftRevision: number; baseRevision: number }> {
   const { fileId, role, sourcePath, operatorGithub } = opts
   const key = role === 'tr' ? 'translation' : 'proofread'
-  const record = await fetchRecordForWrite(wrapper, fileId)
-  const { operatorQq, operatorId } = await resolveOperator(
-    wrapper,
-    operatorGithub
-  )
+  const head = await readBranchHead(wrapper, workTarget)
+  const [record, { operatorQq, operatorId }] = await Promise.all([
+    fetchRecordForWrite(wrapper, fileId, head.sha),
+    resolveOperator(wrapper, operatorGithub, head.sha),
+  ])
   const path = draftPath(sourcePath, fileId, role)
   const baseRevision = Number(record[key]?.revision || 0)
+  checkRevision(role, opts.baseRevision ?? -1, baseRevision)
   const draftRevision = Number(record[key]?.draft_revision || 0) + 1
   const now = new Date().toISOString().replace(/\.\d+Z$/, 'Z')
   record[key] = { ...(record[key] || {}), draft_revision: draftRevision }
@@ -957,7 +942,8 @@ export async function saveDraft(
         content: utf8ToBase64(JSON.stringify(record, null, 2) + '\n'),
       },
     ],
-    `${TRACK_LABEL[role]}中途保存 ${fileId}`
+    `${TRACK_LABEL[role]}中途保存 ${fileId}`,
+    head
   )
   return { draftRevision, baseRevision }
 }
@@ -1016,17 +1002,22 @@ export async function completeStage(
 ): Promise<{ directProofread: boolean; commitSha: string }> {
   const { fileId, role, sourcePath, operatorGithub, baseRevision } = opts
   const key = role === 'tr' ? 'translation' : 'proofread'
-  const record = await fetchRecordForWrite(wrapper, fileId)
-  const current = Number(record[key]?.revision || 0)
-  if (baseRevision >= 0 && current !== baseRevision)
-    throw new StaleRevisionError(
-      `该文件的${TRACK_LABEL[role]}已被他人更新（你打开时是第 ${baseRevision} 版，` +
-        `现在是第 ${current} 版）。请重新打开加载最新内容，避免覆盖对方的成果。`
-    )
-
   const outputPath = completionPath(sourcePath, fileId, role)
   const stamped = stampTranslator(opts.contentB64, opts.translatorDisplay)
-  const files: { path: string; content: string | null }[] = []
+  const files: WorkFile[] = []
+  const txtRequest = role === 'pr' ? Promise.all([fetchRawTxt(fileId), fetchNameDict()]) : null
+  const head = await readBranchHead(wrapper, workTarget)
+  // 旧稿、版本和提交父节点必须属于同一次提交，避免查完版本后分支已推进。
+  const [record, old, { operatorQq, operatorId }, txt] = await Promise.all([
+    fetchRecordForWrite(wrapper, fileId, head.sha),
+    wrapper.getContent(WORK_OWNER, WORK_REPO, head.sha, outputPath).catch((error: any) => {
+      if (error?.response?.status === 404) return null
+      throw error
+    }),
+    resolveOperator(wrapper, operatorGithub, head.sha),
+    txtRequest,
+  ])
+  checkRevision(role, baseRevision, Number(record[key]?.revision || 0))
 
   // 草稿已晋升为正式稿，同一提交里删掉，避免下次打开又恢复出旧内容
   const draft =
@@ -1042,34 +1033,22 @@ export async function completeStage(
   // 旧正式稿轮换为唯一显式备份；内容没变就不必留
   const backupDir = role === 'tr' ? 'translated_backup' : 'proofread_backup'
   let unchanged = false
-  try {
-    const old = await wrapper.getContent(
-      WORK_OWNER,
-      WORK_REPO,
-      WORK_BRANCH,
-      outputPath,
-      true
-    )
+  if (old) {
     const oldB64 = (old.content as string).replace(/\n/g, '')
     if (oldB64 === stamped) unchanged = true
     else
       files.push({
         path: stagePathFromAny(sourcePath, fileId, backupDir),
         content: oldB64,
+        sha: old.sha,
       })
-  } catch (error: any) {
-    if (error?.response?.status !== 404) throw error
   }
-  files.push({ path: outputPath, content: stamped })
+  files.push({ path: outputPath, content: stamped, sha: unchanged ? old.sha : undefined })
 
   // 协议第 7 节：内容与现有正式稿完全相同且已完成 → 幂等成功，不增加版本。
   // 仍然写记录（操作者可能变了，例如重做），只是 revision 保持不动。
   const idempotent = unchanged && record[key]?.state === '完成'
 
-  const { operatorQq, operatorId } = await resolveOperator(
-    wrapper,
-    operatorGithub
-  )
   const directProofread = applyRecordTrack(record, {
     role,
     state: '完成',
@@ -1088,12 +1067,9 @@ export async function completeStage(
     })
 
   // 校对完成时生成纯中文 TXT；原文缺失就跳过，不阻断提交
-  if (role === 'pr') {
+  if (txt) {
     try {
-      const [rawTxt, dict] = await Promise.all([
-        fetchRawTxt(fileId),
-        fetchNameDict(),
-      ])
+      const [rawTxt, dict] = txt
       if (rawTxt !== null) {
         const { data } = extractInfoFromCsvText(base64ToUtf8(stamped))
         files.push({
@@ -1114,7 +1090,8 @@ export async function completeStage(
   const commitSha = await commitWorkFiles(
     wrapper,
     files,
-    `${TRACK_LABEL[role]}完成 ${fileId}`
+    `${TRACK_LABEL[role]}完成 ${fileId}`,
+    head
   )
   return { directProofread, commitSha }
 }
@@ -1416,6 +1393,47 @@ export async function updateTracks(
     await restampTranslator(wrapper, docFromIssue(issue), translator)
 }
 
+function canClaim(issue: any, key: TrackKey) {
+  const track = parseTrack(issue.body, key)
+  return issue.state === 'open' && !isArchivedIssue(issue) &&
+    track.state === '待认领' && !track.user
+}
+
+// 单条和批量认领共用。写记录时沿用读取时的文件版本，不拿更新后的版本强行覆盖。
+export async function claimWorkTrack(
+  wrapper: any,
+  doc: Pick<DocTask, 'number' | 'title'>,
+  key: TrackKey,
+  username: string
+): Promise<boolean> {
+  const [issue, { record, sha }] = await Promise.all([
+    wrapper.getIssue(WORK_OWNER, WORK_REPO, doc.number),
+    readRecord(wrapper, doc.title, WORK_BRANCH),
+  ])
+  if (issue.title !== doc.title || !canClaim(issue, key)) return false
+  const track = record[key === 'tr' ? 'translation' : 'proofread']
+  const mine = track?.state === '进行中' && sameWorkUser(track.operator_github, username)
+  if (track?.state && track.state !== '待认领' && !mine) return false
+  if (!mine) {
+    const member = findWorkUser(username)
+    applyRecordTrack(record, {
+      role: key, state: '进行中', directMachine: false, artifactPath: '',
+      operatorGithub: username, operatorId: member?.[0] || username,
+      operatorQq: member?.[1].qq || '',
+    })
+    await putRecord(wrapper, doc.title, record, sha, `${TRACK_LABEL[key]}进行中记录 ${doc.title}`)
+  }
+  // 重读最新工单，避免覆盖另一轨刚发生的变动。上次只写成记录时也能重试。
+  const current = await wrapper.getIssue(WORK_OWNER, WORK_REPO, doc.number)
+  if (!canClaim(current, key)) {
+    const updated = parseTrack(current.body, key)
+    return current.state === 'open' && !isArchivedIssue(current) &&
+      updated.state === '进行中' && sameWorkUser(updated.user, username)
+  }
+  await writeTrack(wrapper, doc.number, current, key, { user: username, state: '进行中' })
+  return true
+}
+
 // 统一的轨道更新：拉最新 body → 改指定轨 → 回写 body + 同步 assignees（两轨全完成则关 issue）
 // wrapper 用 any 以免和 auth.ts 形成类型耦合
 export async function applyTrack(
@@ -1425,6 +1443,16 @@ export async function applyTrack(
   track: Track
 ): Promise<void> {
   const issue = await wrapper.getIssue(WORK_OWNER, WORK_REPO, issueNumber)
+  await writeTrack(wrapper, issueNumber, issue, key, track)
+}
+
+async function writeTrack(
+  wrapper: any,
+  issueNumber: number,
+  issue: any,
+  key: TrackKey,
+  track: Track
+) {
   const body = setTrackInBody(issue.body, key, track)
   const tr = key === 'tr' ? track : parseTrack(body, 'tr')
   const pr = key === 'pr' ? track : parseTrack(body, 'pr')
@@ -1432,6 +1460,6 @@ export async function applyTrack(
   await wrapper.updateIssue(WORK_OWNER, WORK_REPO, issueNumber, {
     body,
     assignees: assigneesOf(tr, pr),
-    state: done ? 'closed' : 'open',
+    state: isArchivedIssue(issue) || done ? 'closed' : 'open',
   })
 }

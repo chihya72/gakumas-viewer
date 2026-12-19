@@ -9,6 +9,7 @@ import { WORK_OWNER, WORK_REPO, WORK_BRANCH } from '../helper/workflow'
 import {
   remoteVoiceSource, parseVoices, previewEdit, homeVoiceStatus, escapeVoiceNewlines,
   completedVoiceEdit, saveGithubVoices, restoreVoiceDrafts,
+  voiceDraft, voiceConflict, VoiceConflictError, nextVoiceToReview, voiceReviewQueue,
   scenesFor, sceneProgress, sceneKeys, voiceScenes, matchesVoiceStatus, statusLabels,
   type HomeVoice, type VoiceEdits, type VoiceSource, type VoiceScene, type VoiceFilter,
 } from '../helper/home-voice'
@@ -18,6 +19,10 @@ const router = useRouter()
 const rows = shallowRef<HomeVoice[]>([])
 const source = shallowRef<VoiceSource>()
 const edits = shallowRef<VoiceEdits>({})
+const sending = shallowRef<VoiceEdits>({})
+const sendingCount = computed(() => Object.keys(sending.value).length)
+const showQueue = ref(false)
+const cacheError = ref('')
 const selectedId = ref(String(route.query.id || ''))
 const search = ref('')
 const character = ref('')
@@ -44,7 +49,11 @@ const decoding = ref(false)
 let playbackEpoch = 0
 let decodeController: AbortController | undefined
 
-const selected = computed(() => rows.value.find((row) => row.voiceAssetId === selectedId.value))
+const byId = computed(() => new Map(rows.value.map((row) => [row.voiceAssetId, row])))
+const selected = computed(() => byId.value.get(selectedId.value))
+const queueItems = computed(() => voiceReviewQueue(byId.value, edits.value))
+const ready = computed(() => queueItems.value.filter((item) => !item.conflict))
+const conflictCount = computed(() => queueItems.value.length - ready.value.length)
 const characters = computed(() => [...new Map(rows.value.map((row) => [row.characterCode, row.speaker])).entries()]
   .sort(([a], [b]) => a.localeCompare(b)))
 const previewScene = ref<VoiceScene>('home')
@@ -63,21 +72,26 @@ const visible = computed(() => {
 const pageCount = computed(() => Math.max(1, Math.ceil(visible.value.length / pageSize)))
 const paged = computed(() => visible.value.slice((Math.min(page.value, pageCount.value) - 1) * pageSize, Math.min(page.value, pageCount.value) * pageSize))
 const currentEdit = computed(() => selected.value && edits.value[selected.value.voiceAssetId])
+const currentConflict = computed(() => currentEdit.value && voiceConflict(selected.value, currentEdit.value))
+const readOnly = computed(() => busy.value || selected.value?.audio_missing || !!sending.value[selectedId.value])
 const jaText = computed({ get: () => currentEdit.value?.ja ?? selected.value?.ja ?? '', set: (value: string) => updateEdit({ ja: value }) })
 const zhText = computed({ get: () => currentEdit.value?.zh ?? selected.value?.zh ?? '', set: (value: string) => updateEdit({ zh: value }) })
 
 function cacheDrafts() {
   if (!source.value) return
-  try { localStorage.setItem(`home-voice-drafts:${source.value.key}`, JSON.stringify(edits.value)) }
-  catch { error.value = '浏览器草稿保存失败，请完成校对或复制当前修改内容后再关闭页面。' }
+  try {
+    localStorage.setItem('home-voice-drafts:' + source.value.key, JSON.stringify(edits.value))
+    cacheError.value = ''
+  } catch { cacheError.value = '浏览器无法保存草稿和待提交清单。关闭页面前请先提交或复制修改内容。' }
 }
-function updateEdit(patch: Partial<VoiceEdits[string]>) {
+function updateEdit(patch: Partial<Pick<VoiceEdits[string], 'ja' | 'zh'>>) {
   const row = selected.value
-  if (!row) return
-  const current = edits.value[row.voiceAssetId] || { baseJa: row.ja, baseZh: row.zh, ja: row.ja, zh: row.zh }
-  edits.value = { ...edits.value, [row.voiceAssetId]: { ...current, ...patch } }
+  if (!row || readOnly.value) return
+  const current = currentEdit.value || voiceDraft(row)
+  // An edit after approval needs another explicit confirmation before batching.
+  edits.value = { ...edits.value, [row.voiceAssetId]: { ...current, ...patch, queued: false } }
   cacheDrafts()
-  notice.value = '已自动保存到浏览器草稿'
+  if (current.queued) notice.value = '本条已改回草稿，修改完成后请重新加入待提交。'
 }
 function resetFilters() {
   page.value = 1
@@ -102,7 +116,7 @@ function stopAudio() {
 function select(row: HomeVoice, updateUrl = true) {
   stopAudio()
   selectedId.value = row.voiceAssetId
-  if (updateUrl) router.replace({ path: '/home-voice', query: { id: row.voiceAssetId, scene: scene.value, status: state.value } })
+  if (updateUrl && route.path === '/home-voice') router.replace({ path: route.path, query: { id: row.voiceAssetId, scene: scene.value, status: state.value } })
 }
 function openEditor(row: HomeVoice) {
   select(row)
@@ -170,26 +184,108 @@ async function play() {
     if (e.name !== 'AbortError' && epoch === playbackEpoch) error.value = e.message || String(e)
   } finally { if (epoch === playbackEpoch) decoding.value = false }
 }
-async function completeReview() {
+function queueCurrent(event?: KeyboardEvent) {
   const row = selected.value
-  if (!source.value || !row || row.audio_missing || busy.value) return
-  busy.value = true; error.value = ''; notice.value = ''
+  if (!row || readOnly.value || currentEdit.value?.queued || event?.isComposing || event?.repeat) return
   try {
-    const edit = completedVoiceEdit(row, edits.value[row.voiceAssetId])
-    const result = await saveGithubVoices(source.value, { [row.voiceAssetId]: edit }, store.octokitWrapper)
-    const index = visible.value.indexOf(row)
-    rows.value = result.rows; commitUrl.value = result.url
-    if (!visible.value.some((item) => item.voiceAssetId === row.voiceAssetId)) {
-      const next = visible.value[Math.min(index, visible.value.length - 1)]
-      if (next) select(next)
-      else resetFilters()
+    const edit = completedVoiceEdit(row, currentEdit.value)
+    edits.value = { ...edits.value, [row.voiceAssetId]: { ...voiceDraft(row, edit), queued: true } }
+    cacheDrafts()
+    error.value = ''
+    const next = nextVoiceToReview(visible.value, row.voiceAssetId, edits.value, sending.value)
+    if (next) {
+      select(next)
+      locate(next.voiceAssetId)
     }
-    const remaining = { ...edits.value }
-    delete remaining[row.voiceAssetId]
-    edits.value = remaining; cacheDrafts()
-    notice.value = row.voiceAssetId + ' 已完成校对并保存到 GitHub。'
+    notice.value = next ? '已加入待提交，已切换到下一条。' : '当前筛选下已没有可加入的语音，可以批量提交了。'
   } catch (e: any) { error.value = e.message || String(e) }
-  finally { busy.value = false }
+}
+function unqueue(id: string) {
+  const edit = edits.value[id]
+  if (!edit?.queued || sending.value[id]) return
+  const remaining = { ...edits.value }
+  if (edit.ja === edit.baseJa && edit.zh === edit.baseZh) delete remaining[id]
+  else remaining[id] = { ...edit, queued: false }
+  edits.value = remaining
+  cacheDrafts()
+  notice.value = '已移出待提交，修改过的文本保留为草稿。'
+}
+function inspectQueued(id: string) {
+  const row = byId.value.get(id)
+  if (!row) return
+  if (!visible.value.includes(row)) clearFilters()
+  select(row)
+  locate(row.voiceAssetId)
+  nextTick(() => editor.value?.scrollIntoView({ block: 'start' }))
+}
+function discardDraft(id: string) {
+  if (sending.value[id] || !window.confirm('确定放弃这条语音的本地草稿？\n' + id)) return
+  const remaining = { ...edits.value }
+  delete remaining[id]
+  edits.value = remaining
+  cacheDrafts()
+  error.value = ''
+  notice.value = '已放弃本条草稿。'
+}
+function keepDraft() {
+  const row = selected.value
+  if (!row || !currentConflict.value || readOnly.value) return
+  edits.value = { ...edits.value, [row.voiceAssetId]: voiceDraft(row, currentEdit.value) }
+  cacheDrafts()
+  error.value = ''
+  notice.value = '已保留编辑框中的内容，请确认后重新加入待提交。'
+}
+
+function refreshRows(latest: HomeVoice[]) {
+  const index = visible.value.findIndex((row) => row.voiceAssetId === selectedId.value)
+  rows.value = latest
+  const current = visible.value.find((row) => row.voiceAssetId === selectedId.value)
+  const next = current || visible.value[Math.max(0, Math.min(index, visible.value.length - 1))]
+  if (!next) resetFilters()
+  else {
+    if (!current) select(next)
+    locate(next.voiceAssetId)
+  }
+}
+function submitBatch() {
+  return submit(ready.value.map(({ id }) => id))
+}
+function submitCurrent() {
+  return submit([selectedId.value])
+}
+async function submit(ids: string[]) {
+  if (!source.value || busy.value || sendingCount.value || !ids.length) return
+  error.value = ''; notice.value = ''; commitUrl.value = ''
+  try {
+    const batch: VoiceEdits = {}
+    for (const id of ids) {
+      const row = byId.value.get(id)
+      if (!row) throw new Error('语音已从总表移除：' + id)
+      batch[id] = completedVoiceEdit(row, edits.value[id])
+    }
+    // Only these IDs are read-only while the request is running.
+    sending.value = batch
+    const result = await saveGithubVoices(source.value, batch, store.octokitWrapper)
+    const remaining = { ...edits.value }
+    for (const id of ids) delete remaining[id]
+    edits.value = remaining
+    cacheDrafts()
+    refreshRows(result.rows)
+    commitUrl.value = result.url
+    notice.value = '已将 ' + ids.length + ' 条语音提交到 GitHub。'
+  } catch (e: any) {
+    if (e instanceof VoiceConflictError) {
+      // A one-off review of unchanged text may have had no local draft.
+      const row = byId.value.get(ids[0])
+      if (ids.length === 1 && row && !edits.value[ids[0]]) {
+        edits.value = { ...edits.value, [ids[0]]: voiceDraft(row) }
+        cacheDrafts()
+      }
+      refreshRows(e.rows)
+      showQueue.value = true
+    }
+    error.value = e.message || String(e)
+  } finally { sending.value = {} }
 }
 onMounted(async () => {
   const next = remoteVoiceSource(WORK_OWNER, WORK_REPO, WORK_BRANCH, 'home-voice')
@@ -232,8 +328,7 @@ onBeforeUnmount(stopAudio)
       <span>{{ progress.label }} · 已译 {{ progress.translated }} / {{ progress.total }} · 已校对 {{ progress.reviewed }}</span>
       <span class="hint">共用语音可属于多个场景，全部场景按 ID 去重</span>
     </div>
-    <p v-if="error" role="alert" class="error">{{ error }}</p>
-    <p v-if="notice" role="status" class="notice">{{ notice }} <a v-if="commitUrl" :href="commitUrl" target="_blank" rel="noopener">查看提交</a></p>
+    <p v-if="!rows.length && error" role="alert" class="error">{{ error }}</p>
     <div v-if="rows.length" class="workspace">
       <aside class="voice-list">
         <div class="filters">
@@ -250,7 +345,10 @@ onBeforeUnmount(stopAudio)
         <div ref="list" class="list-items" aria-label="语音列表">
           <button v-for="row in paged" :key="row.voiceAssetId" :class="{ active: row.voiceAssetId === selectedId }" :aria-pressed="row.voiceAssetId === selectedId" @click="openEditor(row)">
             <span class="row-heading">{{ row.speaker || row.characterCode }} <small>{{ statusLabels[homeVoiceStatus(row)] }}</small>
-              <small v-if="edits[row.voiceAssetId]">有草稿</small>
+              <small v-if="sending[row.voiceAssetId]">提交中</small>
+              <small v-else-if="edits[row.voiceAssetId] && voiceConflict(row, edits[row.voiceAssetId])">需核对</small>
+              <small v-else-if="edits[row.voiceAssetId]?.queued" class="queued">待提交</small>
+              <small v-else-if="edits[row.voiceAssetId]">有草稿</small>
             </span>
             <span class="scene-label">{{ scenesFor(row).map((key) => voiceScenes[key]).join(' · ') }}</span>
             <span class="voice-id">{{ row.voiceAssetId }}</span>
@@ -259,35 +357,73 @@ onBeforeUnmount(stopAudio)
         </div>
         <div v-if="visible.length" class="pagination"><button :disabled="page <= 1" @click="page--">上一页</button><span>{{ Math.min(page, pageCount) }} / {{ pageCount }}</span><button :disabled="page >= pageCount" @click="page++">下一页</button></div>
       </aside>
-      <article v-if="selected" ref="editor" class="editor">
-        <div class="editor-title">
-          <h2>{{ selected.speaker || selected.characterCode }} <span>{{ statusLabels[homeVoiceStatus(selected)] }}</span></h2>
-          <div class="scene-picker" aria-label="气泡示意场景">
-            <button v-for="key in scenesFor(selected)" :key="key" :aria-pressed="previewScene === key" @click="previewScene = key">{{ voiceScenes[key] }}</button>
+      <article ref="editor" class="editor">
+        <template v-if="selected">
+          <div class="editor-title">
+            <h2>{{ selected.speaker || selected.characterCode }} <span>{{ statusLabels[homeVoiceStatus(selected)] }}</span></h2>
+            <div class="scene-picker" aria-label="气泡示意场景">
+              <button v-for="key in scenesFor(selected)" :key="key" :aria-pressed="previewScene === key" @click="previewScene = key">{{ voiceScenes[key] }}</button>
+            </div>
+          </div>
+          <p class="voice-id selected-id">{{ selected.voiceAssetId }}</p>
+          <p v-if="selected.audio_missing" class="notice">主表已有引用，资源清单暂缺同名音频。下次收录时会自动检查。</p>
+          <div v-else class="player">
+            <button :disabled="decoding" @click="play">{{ decoding ? '解析 ACB…' : '播放 / 重播' }}</button>
+            <button :disabled="!audioUrl && !decoding" @click="stopAudio">停止</button>
+            <audio ref="audio" controls preload="none" aria-label="语音播放器" />
+          </div>
+          <p v-if="selected.asr_error || selected.asr_review?.length" class="hint">识别提示　{{ selected.asr_error || selected.asr_review?.map((reason) => reviewReasons[reason] || reason).join('、') }}</p>
+          <div v-if="currentConflict && !selected.audio_missing" class="conflict">
+            <strong>仓库内容已更新，请对照下方草稿</strong>
+            <p lang="ja">{{ selected.ja || '（日文为空）' }}</p>
+            <p lang="zh-CN">{{ selected.zh || '（中文为空）' }}</p>
+            <div class="controls">
+              <button @click="keepDraft">保留编辑框内容，重新校对</button>
+              <button @click="discardDraft(selectedId)">放弃本条草稿，采用仓库版</button>
+            </div>
+          </div>
+          <div class="edit-grid" @keydown.ctrl.enter.exact.prevent="queueCurrent($event)" @keydown.meta.enter.exact.prevent="queueCurrent($event)">
+            <div class="fields">
+              <label class="text-field">日语原文<textarea v-model="jaText" :disabled="readOnly" lang="ja" rows="5" spellcheck="false" /></label>
+              <label class="text-field">简体中文<textarea v-model="zhText" :disabled="readOnly" placeholder="填写译文后可预览中文气泡" lang="zh-CN" rows="5" spellcheck="false" /></label>
+            </div>
+            <voice-scene-preview :scene="previewScene" :ja="jaText" :zh="zhText" />
+          </div>
+          <details class="original"><summary>查看本次载入的原稿</summary><p lang="ja">{{ escapeVoiceNewlines(selected.ja) }}</p><p lang="zh-CN">{{ escapeVoiceNewlines(selected.zh) }}</p></details>
+        </template>
+        <div v-else class="empty">当前条件下没有语音。<button class="link" @click="clearFilters">查看全部</button></div>
+        <div class="actions controls">
+          <template v-if="selected">
+            <button v-if="currentEdit?.queued" :disabled="readOnly" @click="unqueue(selectedId)">移出待提交</button>
+            <button v-else class="primary" :disabled="readOnly || !!currentConflict" aria-keyshortcuts="Control+Enter Meta+Enter" @click="queueCurrent()">加入待提交并下一条</button>
+            <button class="link" :disabled="readOnly || !!currentConflict || !!sendingCount" @click="submitCurrent">仅提交本条</button>
+          </template>
+          <div class="batch controls">
+            <button v-if="queueItems.length" :aria-expanded="showQueue" aria-controls="voice-queue" @click="showQueue = !showQueue">{{ showQueue ? '收起清单' : '查看清单' }}</button>
+            <button class="primary" :disabled="!!sendingCount || !ready.length" @click="submitBatch">
+              {{ sendingCount ? '正在提交 ' + sendingCount + ' 条…' : '批量提交（' + ready.length + '）' }}
+            </button>
           </div>
         </div>
-        <p class="voice-id selected-id">{{ selected.voiceAssetId }}</p>
-        <p v-if="selected.audio_missing" class="notice">主表已有引用，资源清单暂缺同名音频。下次收录时会自动检查。</p>
-        <div v-else class="player">
-          <button :disabled="decoding" @click="play">{{ decoding ? '解析 ACB…' : '播放 / 重播' }}</button>
-          <button :disabled="!audioUrl && !decoding" @click="stopAudio">停止</button>
-          <audio ref="audio" controls preload="none" aria-label="语音播放器" />
-        </div>
-        <p v-if="selected.asr_error || selected.asr_review?.length" class="hint">识别提示　{{ selected.asr_error || selected.asr_review?.map((reason) => reviewReasons[reason] || reason).join('、') }}</p>
-        <div class="edit-grid">
-          <div class="fields">
-            <label class="text-field">日语原文<textarea v-model="jaText" :disabled="busy || selected.audio_missing" lang="ja" rows="5" spellcheck="false" /></label>
-            <label class="text-field">简体中文<textarea v-model="zhText" :disabled="busy || selected.audio_missing" placeholder="填写译文后可预览中文气泡" lang="zh-CN" rows="5" spellcheck="false" /></label>
-          </div>
-          <voice-scene-preview :scene="previewScene" :ja="jaText" :zh="zhText" />
-        </div>
-        <details class="original"><summary>查看本次载入的原稿</summary><p lang="ja">{{ escapeVoiceNewlines(selected.ja) }}</p><p lang="zh-CN">{{ escapeVoiceNewlines(selected.zh) }}</p></details>
-        <div class="actions">
-          <button class="primary" :disabled="busy || selected.audio_missing" @click="completeReview">{{ busy ? '保存中…' : '完成校对' }}</button>
-        </div>
-        <p class="hint">草稿自动暂存在浏览器。完成校对后，本条日中内容将保存到 GitHub 并同步到所有适用场景。</p>
+        <p class="hint">按 Ctrl + Enter 加入并切到下一条。草稿和清单保存在本浏览器。批量提交包含所有筛选条件下已加入的语音。</p>
+        <p v-if="cacheError" role="alert" class="error">{{ cacheError }}</p>
+        <p v-if="error" role="alert" class="error">{{ error }}</p>
+        <p v-if="notice || commitUrl" role="status" class="notice">{{ notice }} <a v-if="commitUrl" :href="commitUrl" target="_blank" rel="noopener">查看上次提交</a></p>
+        <p v-if="conflictCount" class="conflict">{{ conflictCount }} 条草稿需要核对，已从批量提交中排除。可在清单中查看，其他条目可先提交。</p>
+        <ul v-if="showQueue && queueItems.length" id="voice-queue" aria-label="待提交与需核对的语音">
+          <li v-for="item in queueItems" :key="item.id">
+            <div>
+              <span class="voice-id">{{ item.id }}</span>
+              <strong v-if="item.conflict">{{ item.conflict }}</strong>
+              <span v-if="!item.row">{{ item.edit.ja }}</span>
+              <span>{{ item.edit.zh }}</span>
+            </div>
+            <button v-if="item.row" @click="inspectQueued(item.id)">{{ item.conflict ? '核对' : '查看' }}</button>
+            <button v-if="!item.row || item.row.audio_missing" @click="discardDraft(item.id)">放弃草稿</button>
+            <button v-else-if="!item.conflict" :disabled="!!sending[item.id]" @click="unqueue(item.id)">移出</button>
+          </li>
+        </ul>
       </article>
-      <div v-else class="empty">当前条件下没有语音。<button class="link" @click="clearFilters">查看全部</button></div>
     </div>
     <div v-else-if="!busy" class="empty">暂未读取到语音数据。</div>
     <p v-if="busy && !rows.length" role="status">正在读取语音总表…</p>
@@ -296,7 +432,7 @@ onBeforeUnmount(stopAudio)
 
 <style scoped>
 .voice-page { --voice-ink: #0f172a; --voice-muted: #475569; --voice-border: #cbd5e1; --voice-primary: #075985; color: var(--voice-ink); }
-.filter-row, .pagination, .editor-title, .player, .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.filter-row, .pagination, .editor-title, .player, .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 button, input, select, textarea { font: inherit; }
 button { margin: 0; min-height: 44px; border: 1px solid var(--voice-border); border-radius: 6px; padding: 8px 12px; background: #fff; color: var(--voice-ink); cursor: pointer; }
 button:hover { background: #f0f9ff; }
@@ -334,10 +470,11 @@ summary { cursor: pointer; min-height: 44px; line-height: 44px; }
 .list-items button.active { background: #e0f2fe; box-shadow: inset 3px 0 var(--voice-primary); }
 .row-heading { font-weight: 600; }
 .row-heading small { margin-left: 8px; font-weight: 400; color: var(--voice-primary); }
+.row-heading .queued { color: #166534; font-weight: 600; }
 .voice-id { font-family: monospace; font-size: 12px; overflow-wrap: anywhere; color: var(--voice-muted); }
 .preview { min-width: 0; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pagination { margin-top: auto; padding: 12px; justify-content: space-between; font-size: 13px; }
-.editor { display: flex; flex-direction: column; padding: 20px; }
+.editor { display: flex; flex-direction: column; padding: 20px; scroll-margin-top: 90px; }
 .editor-title { justify-content: space-between; }
 h2 { margin: 0; font-size: 22px; }
 h2 span { font-size: 14px; font-weight: 400; color: var(--voice-muted); }
@@ -350,6 +487,13 @@ textarea { font-size: 16px; font-weight: 400; line-height: 1.75; resize: vertica
 .original { margin-bottom: 16px; }
 .original p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.75; }
 .actions { border-top: 1px solid var(--voice-border); padding-top: 16px; margin-top: auto; }
+.batch { margin-left: auto; }
+.conflict { background: #fffbeb; color: #854d0e; padding: 12px; border-radius: 6px; margin-bottom: 12px; }
+.conflict p { white-space: pre-wrap; overflow-wrap: anywhere; }
+#voice-queue { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow-y: auto; }
+#voice-queue li { display: flex; gap: 8px; align-items: center; border-top: 1px solid var(--voice-border); padding: 8px 0; font-size: 14px; }
+#voice-queue li div { display: grid; gap: 4px; flex: 1; overflow-wrap: anywhere; min-width: 0; }
+#voice-queue strong { color: #854d0e; }
 .empty { padding: 40px 24px; text-align: center; border: 1px dashed var(--voice-border); border-radius: 8px; line-height: 1.8; }
 @media (max-width: 1040px) {
   .scenes { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -361,6 +505,8 @@ textarea { font-size: 16px; font-weight: 400; line-height: 1.75; resize: vertica
   .workspace { grid-template-columns: 1fr; }
   .list-items { max-height: 240px; }
   .editor { padding: 14px; scroll-margin-top: 132px; }
+  .batch { width: 100%; margin: 0; }
+  .controls .primary { flex: 1; }
   .filters { padding: 12px; gap: 6px; }
   label { font-size: 16px; }
   .scenes button { padding: 8px; font-size: 13px; }

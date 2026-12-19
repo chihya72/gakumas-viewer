@@ -2,7 +2,9 @@
 
 [用户手册](https://docs.sc-viewer.top)
 
-[主页语音播放与日中校对](docs/home-voice.md)：直接关联主页语音 GitHub 仓库，页面内使用 vgmstream WebAssembly 按需解析 ACB，点击“完成校对”保存本条文本和状态，不发布 WAV。
+汉化工作台按原文入库日分页。表头全选只勾选当前页可认领的文件，“批量认领翻译”和“批量认领校对”各自显示可认领的数量。切换日期或筛选后，隐藏的勾选项会清除。管理页需要跨页处理时，请使用独立的“跨页选择全部筛选结果”按钮。
+
+[气泡语音播放与日中校对](docs/home-voice.md)支持按需播放 ACB、连续校对和批量提交。在编辑框按 `Ctrl + Enter` 暂存并进入下一条，最后点击“批量提交”一次写回工作仓库。
 
 - [sc-viewer](https://sc-viewer.top): deployed instance
 - [User Script](https://static.sc-viewer.top/viewer-button.user.js): userscript to redirect user from github csv page to [sc-viewer](https://sc-viewer.top) page

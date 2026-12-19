@@ -182,6 +182,7 @@ export default defineComponent({
       pretranslatedCsvUrl: null as null | string,
       translator: '',
       isLoading: false,
+      loadVersion: 0,
       isPreviewing: false,
       // csvFilename: "", // the csv file name after download
       // TODO: a extended csv path to help present the file
@@ -189,6 +190,11 @@ export default defineComponent({
       hasPreviewed: false,
       showIndexModal: false,
     }
+  },
+  deactivated() {
+    // A request can still resolve after this keep-alive editor has been left.
+    this.loadVersion++
+    this.isLoading = false
   },
   computed: {
     jsonUrl: {
@@ -209,7 +215,8 @@ export default defineComponent({
       this.pretranslatedCsvUrl = null
       this.translatedCsvUrl = queryTranslatedCsv(newVal)
       // if (store.currentMode !== DataMode.Raw) return
-      this.pretranslatedCsvUrl = await queryPreTranslatedCsv(newVal)
+      const url = await queryPreTranslatedCsv(newVal).catch(() => null)
+      if (this.jsonUrl === newVal) this.pretranslatedCsvUrl = url
       // 工作台流程：直接编辑打开的文件，不再自动弹"发现远程翻译/预翻译"提示
       // （pretranslatedCsvUrl 仍保留，供"预翻译"按钮手动使用）
     },
@@ -313,6 +320,7 @@ export default defineComponent({
       sourceInput: File | string,
       source: DataSource | null
     ) {
+      const version = ++this.loadVersion
       try {
         this.data = []
         this.isPreviewing = false
@@ -320,25 +328,26 @@ export default defineComponent({
         this.isLoading = true
         const { data, jsonUrl, name, path, translator, mode } =
           await processSourceInput(sourceInput, source)
+        if (version !== this.loadVersion) return false
         store.jsonUrl = jsonUrl
         store.csvFilename = name
         store.path = path
         this.translator = translator
         store.currentMode = mode
-        this.updateRelatedChapterStatus()
+        this.updateRelatedChapterStatus(version).catch(console.warn)
         if (mode === DataMode.Raw) {
           this.getNotification().warning({
             content: this.$t('translate.loadRawWarning'),
             duration: 2000,
           })
         }
-        nextTick(() => {
-          this.data = data
-          this.isLoading = false
-        })
+        this.data = data
+        return true
       } catch (e: any) {
-        console.log(e)
-        alert(e)
+        if (version === this.loadVersion) alert(e?.message || e)
+        return false
+      } finally {
+        if (version === this.loadVersion) this.isLoading = false
       }
     },
     // todo: make this async
@@ -428,13 +437,23 @@ export default defineComponent({
       const csv = this.getCurrentDataString()
       store.base64content = this.b64EncodeUnicode(csv)
     },
-    // 用整段 CSV 文本替换当前内容（草稿恢复用）。不动 jsonUrl / 文件名等来源信息。
+    // 工单内导入和草稿恢复只替换译文，保留仓库原文与当前提交路径。
     applyCsvText(text: string) {
-      const { data, translator } = extractInfoFromCsvText(text)
+      const { data, translator, jsonUrl } = extractInfoFromCsvText(text)
+      if (jsonUrl !== this.jsonUrl || data.length !== this.data.length)
+        throw new Error('CSV 与当前剧情或行数不符，已保留原稿')
+      const updated = this.data.map((row, i) => {
+        if (row.id !== data[i].id || row.text !== data[i].text)
+          throw new Error('CSV 第 ' + (i + 2) + ' 行 ID 或原文不符，已保留原稿')
+        if (typeof data[i].trans !== 'string')
+          throw new Error('CSV 第 ' + (i + 2) + ' 行缺少译文列，已保留原稿')
+        return { ...row, trans: data[i].trans }
+      })
+      const version = this.loadVersion
       this.translator = translator
       this.data = []
       nextTick(() => {
-        this.data = data
+        if (version === this.loadVersion) this.data = updated
       })
     },
     saveCsvToLocalstorage() {
@@ -450,25 +469,26 @@ export default defineComponent({
         duration: 1000,
       })
     },
-    async updateRelatedChapterStatus() {
-      store.eventsCollectionMeta = searchIndexData(
-        this.jsonUrl,
-        await getIndexData()
-      )
-      // store.eventsCollectionMeta = await queryRelated(this.jsonUrl)
-      // TODO: use eventsCollectionMeta for chapter navigation
-      this.nextJsonUrl = await nextJsonUrl(
-        this.jsonUrl,
-        store.eventsCollectionMeta
-      )
-      this.previousJsonUrl = await previousJsonUrl(
-        this.jsonUrl,
-        store.eventsCollectionMeta
-      )
-      if (store.eventsCollectionMeta == null) {
-        this.trueEndJsonUrl = await trueEndJsonUrl(this.jsonUrl)
-        this.firstJsonUrl = await firstJsonUrl(this.jsonUrl)
-      }
+    async updateRelatedChapterStatus(version: number) {
+      const url = this.jsonUrl
+      store.eventsCollectionMeta = null
+      this.nextJsonUrl = this.previousJsonUrl = null
+      this.trueEndJsonUrl = this.firstJsonUrl = null
+      if (!url.endsWith('.json')) return
+      const meta = searchIndexData(url, await getIndexData())
+      if (version !== this.loadVersion) return
+      const [next, previous, end, first] = await Promise.all([
+        nextJsonUrl(url, meta),
+        previousJsonUrl(url, meta),
+        meta ? null : trueEndJsonUrl(url),
+        meta ? null : firstJsonUrl(url),
+      ])
+      if (version !== this.loadVersion) return
+      store.eventsCollectionMeta = meta
+      this.nextJsonUrl = next
+      this.previousJsonUrl = previous
+      this.trueEndJsonUrl = end
+      this.firstJsonUrl = first
     },
   },
 })

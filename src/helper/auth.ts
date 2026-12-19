@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { commitTextFiles, type WorkFile, type BranchHead } from './work-git'
 import { RequestInterface } from '@octokit/types'
 // @ts-ignore
 import { Octokit } from 'https://esm.sh/v122/@octokit/core@4.2.1'
@@ -205,7 +206,7 @@ class OctokitWrapper {
       {
         owner,
         repo,
-        branch,
+        ref: branch,
         path,
         // 破坏 API 代理缓存，确保拿到最新 sha（否则 PUT 会 409 sha 冲突）
         ...(bustCache ? { _cb: Date.now() } : {}),
@@ -259,143 +260,18 @@ class OctokitWrapper {
     }
   }
 
-  // 多文件一次提交：blob → tree → commit → 非强制更新 ref。
-  //
-  // 读 HEAD 必须带 _cb 破坏 API 代理缓存：不加的话连续保存两次，第二次会读到
-  // 上一次提交之前的 sha，拿过期父提交更新引用直接失败（与并发无关）。
-  //
-  // 分支真被推进时也不能直接失败——Bot 每 60 秒轮询就可能写记录，那样任何人在
-  // 仓库任何角落提交一次都会让本次保存作废。只有当**我们要写的这些路径**也被
-  // 别人改过时才算真冲突；否则在新 HEAD 上重建 tree 重试。
-  // content 传 base64；content 为 null 表示删除该路径。
-  // path 相同的以最后一个为准（tree 里不能有重复项）。
   async commitFiles(
     owner: string,
     repo: string,
     branch: string,
     message: string,
-    files: { path: string; content: string | null }[],
-    retriesLeft = 3
+    files: WorkFile[],
+    retriesLeft = 3,
+    initialHead?: BranchHead
   ): Promise<string> {
-    if (!files.length) throw new Error('没有要提交的文件')
-
-    const { data: ref } = await this.request(
-      'GET /repos/{owner}/{repo}/git/ref/{ref}',
-      {
-        owner,
-        repo,
-        ref: `heads/${branch}`,
-        _cb: Date.now(),
-        headers: this.headers,
-      }
+    return commitTextFiles(
+      this, { owner, repo, branch }, message, files, initialHead, retriesLeft
     )
-    const headSha: string = ref.object.sha
-    const { data: head } = await this.request(
-      'GET /repos/{owner}/{repo}/git/commits/{commit_sha}',
-      { owner, repo, commit_sha: headSha, headers: this.headers }
-    )
-
-    const unique = [...new Map(files.map((f) => [f.path, f])).values()]
-    const blobs = await Promise.all(
-      unique.map(async (f) => {
-        // sha: null 是 Git Data API 表示「从树中删除」的写法
-        if (f.content === null)
-          return {
-            path: f.path,
-            mode: '100644' as const,
-            type: 'blob' as const,
-            sha: null,
-          }
-        const { data } = await this.request(
-          'POST /repos/{owner}/{repo}/git/blobs',
-          {
-            owner,
-            repo,
-            content: f.content.replace(/\n/g, ''),
-            encoding: 'base64',
-            headers: this.headers,
-          }
-        )
-        return {
-          path: f.path,
-          mode: '100644' as const,
-          type: 'blob' as const,
-          sha: data.sha as string | null,
-        }
-      })
-    )
-
-    const { data: tree } = await this.request(
-      'POST /repos/{owner}/{repo}/git/trees',
-      {
-        owner,
-        repo,
-        base_tree: head.tree.sha,
-        tree: blobs,
-        headers: this.headers,
-      }
-    )
-    const { data: commit } = await this.request(
-      'POST /repos/{owner}/{repo}/git/commits',
-      {
-        owner,
-        repo,
-        message,
-        tree: tree.sha,
-        parents: [headSha],
-        headers: this.headers,
-      }
-    )
-    try {
-      await this.request('PATCH /repos/{owner}/{repo}/git/refs/{ref}', {
-        owner,
-        repo,
-        ref: `heads/${branch}`,
-        sha: commit.sha,
-        force: false,
-        headers: this.headers,
-      })
-    } catch (e: any) {
-      if (e?.response?.status !== 422 || retriesLeft <= 0) throw e
-      // 分支动了：看动的是不是我们这几个路径
-      const { data: newRef } = await this.request(
-        'GET /repos/{owner}/{repo}/git/ref/{ref}',
-        {
-          owner,
-          repo,
-          ref: `heads/${branch}`,
-          _cb: Date.now(),
-          headers: this.headers,
-        }
-      )
-      const { data: diff } = await this.request(
-        'GET /repos/{owner}/{repo}/compare/{basehead}',
-        {
-          owner,
-          repo,
-          basehead: `${headSha}...${newRef.object.sha}`,
-          headers: this.headers,
-        }
-      )
-      const ours = new Set(unique.map((f) => f.path))
-      const clash = (diff.files || [])
-        .map((f: any) => f.filename)
-        .filter((f: string) => ours.has(f))
-      if (clash.length)
-        throw new Error(
-          '这些文件已被其他人改动，请刷新后重试：\n' +
-            clash.slice(0, 5).join('\n')
-        )
-      return this.commitFiles(
-        owner,
-        repo,
-        branch,
-        message,
-        files,
-        retriesLeft - 1
-      )
-    }
-    return commit.sha
   }
 
   async getOpenPR(owner: string, repo: string, head: string) {

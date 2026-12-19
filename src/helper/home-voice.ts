@@ -1,4 +1,5 @@
 import Papa from 'papaparse'
+import { readBranchHead, createTextCommit, advanceBranch } from './work-git'
 
 export const voiceScenes = {
   home: '主页', dearness: '亲密度主页', costume: '换装', schedule: '培育日程', login: '登录奖励',
@@ -31,6 +32,7 @@ export interface VoiceEdit {
   zh: string
   keepChinese?: boolean
   reviewed?: boolean
+  queued?: boolean
 }
 export type VoiceEdits = Record<string, VoiceEdit>
 export interface VoiceSource {
@@ -106,12 +108,40 @@ export function escapeVoiceNewlines(text: string): string {
   return text.replace(/\r\n?/g, '\n').replace(/\n/g, '\\n')
 }
 
+export function voiceDraft(row: HomeVoice, edit?: VoiceEdit): VoiceEdit {
+  return { baseJa: row.ja, baseZh: row.zh, ja: edit?.ja ?? row.ja, zh: edit?.zh ?? row.zh }
+}
+
+export function voiceConflict(row: HomeVoice | undefined, edit: VoiceEdit) {
+  if (!row) return '语音已从总表移除'
+  if (row.audio_missing) return '暂缺音源'
+  if (row.ja !== edit.baseJa || row.zh !== edit.baseZh) return '原文或译文已被其他操作修改'
+  return ''
+}
+
 export function completedVoiceEdit(row: HomeVoice, edit?: VoiceEdit): VoiceEdit {
-  const current = edit || { baseJa: row.ja, baseZh: row.zh, ja: row.ja, zh: row.zh }
+  const current = edit || voiceDraft(row)
+  const conflict = voiceConflict(row, current)
+  if (conflict) throw new Error(conflict)
   if (!current.ja.trim()) throw new Error('请填写日语原文后完成校对')
   if (!current.zh.trim()) throw new Error('请填写中文译文后完成校对')
   // Completing review approves both displayed texts, including unchanged Chinese.
   return { ...current, keepChinese: true, reviewed: true }
+}
+
+export function voiceReviewQueue(byId: Map<string, HomeVoice>, edits: VoiceEdits) {
+  return Object.entries(edits).map(([id, edit]) => {
+    const row = byId.get(id)
+    return { id, row, edit, conflict: voiceConflict(row, edit) }
+  }).filter(({ edit, conflict }) => edit.queued || conflict)
+}
+
+export function nextVoiceToReview(visible: HomeVoice[], currentId: string, edits: VoiceEdits, sending: VoiceEdits) {
+  const index = visible.findIndex((row) => row.voiceAssetId === currentId)
+  for (let offset = 1; offset < visible.length; offset++) {
+    const row = visible[(index + offset) % visible.length]
+    if (!row.audio_missing && !edits[row.voiceAssetId]?.queued && !sending[row.voiceAssetId]) return row
+  }
 }
 
 export function remoteVoiceSource(owner: string, repo: string, branch: string, directory = ''): VoiceSource {
@@ -171,17 +201,23 @@ export function previewEdit(row: HomeVoice, edit?: VoiceEdit): HomeVoice {
   return updated
 }
 
-export function mergeVoiceEdits(latest: HomeVoice[], edits: VoiceEdits): HomeVoice[] {
-  const known = new Set(latest.map((row) => row.voiceAssetId))
-  for (const id of Object.keys(edits)) {
-    if (!known.has(id)) throw new Error(`语音已从总表移除：${id}`)
+export class VoiceConflictError extends Error {
+  constructor(public rows: HomeVoice[], conflicts: string[]) {
+    super(conflicts.length + ' 条语音需要核对，本次未提交。' + conflicts[0])
   }
+}
+
+export function mergeVoiceEdits(latest: HomeVoice[], edits: VoiceEdits): HomeVoice[] {
+  const known = new Map(latest.map((row) => [row.voiceAssetId, row]))
+  const conflicts: string[] = []
+  for (const [id, edit] of Object.entries(edits)) {
+    const reason = voiceConflict(known.get(id), edit)
+    if (reason) conflicts.push(reason + '：' + id)
+  }
+  if (conflicts.length) throw new VoiceConflictError(latest, conflicts)
   return latest.map((row) => {
     const edit = edits[row.voiceAssetId]
     if (!edit) return row
-    if (row.ja !== edit.baseJa || row.zh !== edit.baseZh) {
-      throw new Error(`这条语音已被其他操作修改：${row.voiceAssetId}。草稿已保留，请复制修改内容，刷新后对照最新原稿合并。`)
-    }
     if (!edit.ja.trim()) throw new Error(`日语原文不能为空：${row.voiceAssetId}`)
     return previewEdit(row, edit)
   })
@@ -217,55 +253,81 @@ export function voiceTextFiles(rows: HomeVoice[], ui: Record<string, unknown>,
   return files
 }
 
-function encodeUtf8(text: string) {
-  let binary = ''
-  new TextEncoder().encode(text).forEach((byte) => { binary += String.fromCharCode(byte) })
-  return btoa(binary)
-}
+// Retain the last published text, separate from the mutable rows returned to the editor.
+// The server's branch head must still match before any of these files can be reused.
+const lastVoiceCommit = new WeakMap<VoiceSource, {
+  sha: string
+  ui: Record<string, unknown>
+  catalog: string
+  exports: Map<string, string>
+}>()
 
 export async function saveGithubVoices(source: VoiceSource, edits: VoiceEdits, wrapper: any) {
   if (!source.github || !wrapper?.userMeta) throw new Error('请先在 viewer 登录 GitHub')
+  const count = Object.keys(edits).length
+  if (!count) throw new Error('没有待提交的语音')
   const target = source.github
   const prefix = source.directory ? `${source.directory}/` : ''
   const headers = wrapper.headers
-  const { data: ref } = await wrapper.request('GET /repos/{owner}/{repo}/git/ref/{ref}', {
-    ...target, ref: `heads/${target.branch}`, _cb: Date.now(), headers,
-  })
-  const head = ref.object.sha
-  const { data: commit } = await wrapper.request('GET /repos/{owner}/{repo}/git/commits/{commit_sha}', {
-    ...target, commit_sha: head, headers,
-  })
-  async function json(path: string) {
+  const subtitlePath = 'exports/home_voice_subtitles.json'
+  async function json(path: string, head: string) {
     let { data } = await wrapper.request('GET /repos/{owner}/{repo}/contents/{path}', {
-      ...target, path: prefix + path, ref: head, headers,
+      ...target, path: prefix + path, ref: head, headers: { ...headers, accept: 'application/vnd.github.raw+json' },
     })
-    if (data.encoding !== 'base64') {
+    if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) data = new TextDecoder().decode(data)
+    if (typeof data === 'string') data = JSON.parse(data)
+    // Some proxies return a parsed JSON document, others the default Contents API envelope.
+    if (data?.encoding === 'none') {
       const response = await wrapper.request('GET /repos/{owner}/{repo}/git/blobs/{file_sha}', {
         ...target, file_sha: data.sha, headers,
       })
       data = response.data
-    }
-    const bytes = Uint8Array.from(atob(data.content.replace(/\s/g, '')), (c) => c.charCodeAt(0))
+    } else if (data?.encoding !== 'base64') return data
+    const binary = atob(data.content.replace(/\s/g, ''))
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
     return JSON.parse(new TextDecoder().decode(bytes))
   }
-  const rows = mergeVoiceEdits(parseVoices(await json('data/voices.json')), edits)
-  const previous = rows.some((row) => !row.zh.trim()) ? await json('exports/home_voice_subtitles.json') : undefined
-  const files = voiceTextFiles(rows, await json('data/subtitle_ui.json'), previous?.subtitles)
-  const tree = []
-  for (const file of files) {
-    const { data } = await wrapper.request('POST /repos/{owner}/{repo}/git/blobs', {
-      ...target, content: encodeUtf8(file.content), encoding: 'base64', headers,
+  let head = await readBranchHead(wrapper, target)
+  for (let attempt = 0; ; attempt++) {
+    const last = lastVoiceCommit.get(source)
+    const cached = last?.sha === head.sha ? last : undefined
+    let subtitleError: unknown
+    const [catalog, ui, previous] = cached
+      ? [JSON.parse(cached.catalog), cached.ui, JSON.parse(cached.exports.get(subtitlePath)!)]
+      : await Promise.all([
+          json('data/voices.json', head.sha),
+          json('data/subtitle_ui.json', head.sha),
+          json(subtitlePath, head.sha).catch((error) => { subtitleError = error }),
+        ])
+    const rows = mergeVoiceEdits(parseVoices(catalog), edits)
+    const partial = rows.some((row) => !row.zh.trim())
+    // A complete catalog can regenerate the subtitles even if the previous file is absent.
+    if (partial && !previous?.subtitles) throw subtitleError || new Error('无法读取现有字幕，已停止提交')
+    const [voices, ...outputs] = voiceTextFiles(rows, ui, partial ? previous.subtitles : undefined)
+    const { data: blob } = await wrapper.request('POST /repos/{owner}/{repo}/git/blobs', {
+      owner: target.owner, repo: target.repo, content: voices.content, encoding: 'utf-8', headers,
     })
-    tree.push({ path: prefix + file.path, mode: '100644', type: 'blob', sha: data.sha })
+    const entries = [
+      { path: prefix + voices.path, sha: blob.sha },
+      ...outputs.filter((file) => cached?.exports.get(file.path) !== file.content)
+        .map((file) => ({ path: prefix + file.path, content: file.content })),
+    ]
+    const sha = await createTextCommit(wrapper, target, head, entries, `校对气泡语音 ${count} 条`)
+    try {
+      await advanceBranch(wrapper, target, sha)
+    } catch (error: any) {
+      const status = error?.status ?? error?.response?.status
+      if (attempt || (status !== 409 && status !== 422)) throw error
+      // A moved branch can include new translations. Re-merge and regenerate all exports once.
+      const latest = await readBranchHead(wrapper, target)
+      if (latest.sha === head.sha) throw error
+      head = latest
+      continue
+    }
+    const exports = new Map(outputs.map((file) => [file.path, file.content]))
+    if (exports.has(subtitlePath)) lastVoiceCommit.set(source, { sha, ui, catalog: voices.content, exports })
+    else lastVoiceCommit.delete(source)
+    return { rows, url: `https://github.com/${target.owner}/${target.repo}/commit/${sha}` }
   }
-  const { data: newTree } = await wrapper.request('POST /repos/{owner}/{repo}/git/trees', {
-    ...target, base_tree: commit.tree.sha, tree, headers,
-  })
-  const { data: newCommit } = await wrapper.request('POST /repos/{owner}/{repo}/git/commits', {
-    ...target, tree: newTree.sha, parents: [head], message: `校对气泡语音 ${Object.keys(edits).length} 条`, headers,
-  })
-  await wrapper.request('PATCH /repos/{owner}/{repo}/git/refs/{ref}', {
-    ...target, ref: `heads/${target.branch}`, sha: newCommit.sha, force: false, headers,
-  })
-  return { rows, url: `https://github.com/${target.owner}/${target.repo}/commit/${newCommit.sha}` }
 }

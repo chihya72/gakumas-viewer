@@ -27,7 +27,7 @@
       </div>
       <n-alert v-if="error" type="error" :bordered="false">{{ error }}</n-alert>
 
-      <section v-if="ranking.length" class="stats" aria-label="数据分析">
+      <section v-if="docs.length" class="stats" aria-label="数据分析">
         <div class="tiles">
           <div v-for="t in tiles" :key="t.label" class="tile">
             <span class="tile-value">{{ t.value }}</span>
@@ -35,8 +35,8 @@
           </div>
         </div>
 
-        <h4 class="chart-title">各成员完成量</h4>
-        <p class="legend">
+        <h4 v-if="ranking.length" class="chart-title">各成员完成量</h4>
+        <p v-if="ranking.length" class="legend">
           <span class="key"><i class="swatch tr" />翻译</span>
           <span class="key"><i class="swatch pr" />校对</span>
         </p>
@@ -111,7 +111,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onActivated, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NAlert, NButton, NEmpty, NSelect, NTag } from 'naive-ui'
 import PushHeader from '../translate/push/PushHeader.vue'
@@ -153,8 +153,8 @@ function rolesOf(d: DocTask): TrackKey[] {
 }
 
 const userOptions = computed(() =>
-  ranking.value.map((r) => ({
-    label: `${r.id}（${r.tr + r.pr}）`,
+  members.value.map((r) => ({
+    label: `${r.id}（完成 ${r.tr + r.pr}）`,
     value: r.id,
   }))
 )
@@ -163,24 +163,24 @@ const myDocs = computed(() =>
   who.value ? docs.value.filter((d) => rolesOf(d).length) : []
 )
 // 工具栏汇总跟排行榜一致，都只数已完成；下面的文件列表仍然含进行中
-const mine = computed(() => ranking.value.find((r) => r.id === who.value))
+const mine = computed(() => members.value.find((r) => r.id === who.value))
 
-// 全员排行：只计已完成的轨道，进行中的不算产出；数据全在内存，不发额外请求
-const ranking = computed(() => {
+// 认领后即可从成员列表找到，只有完成的工序计入排行榜。
+const members = computed(() => {
   const counts = new Map<string, { tr: number; pr: number }>()
   for (const d of docs.value)
     for (const key of ['tr', 'pr'] as TrackKey[]) {
-      if (d[key].state !== '完成') continue
       const id = ownerId(d[key].user)
       if (!id) continue
       const row = counts.get(id) || { tr: 0, pr: 0 }
-      row[key] += 1
+      if (d[key].state === '完成') row[key] += 1
       counts.set(id, row)
     }
   return [...counts]
     .map(([id, row]) => ({ id, ...row }))
     .sort((a, b) => b.tr + b.pr - (a.tr + a.pr) || a.id.localeCompare(b.id))
 })
+const ranking = computed(() => members.value.filter((r) => r.tr + r.pr > 0))
 // 所有条共用同一刻度，长度之间才可比
 const barMax = computed(() =>
   Math.max(1, ...ranking.value.map((r) => r.tr + r.pr))
@@ -199,7 +199,7 @@ const tiles = computed(() => {
       value: docs.value.filter((d) => d.pr.state === '完成').length,
     },
     { label: '有人认领', value: claimed },
-    { label: '参与成员', value: ranking.value.length },
+    { label: '参与成员', value: members.value.length },
   ]
 })
 
@@ -210,8 +210,15 @@ function pick(id: string) {
 }
 
 function open(d: DocTask) {
-  const role = rolesOf(d)[0]
-  const path = role === 'pr' ? d.proofreadPath : d.translatedPath
+  // 同时认领两轨时先翻译，翻译完成再校对。提前认领校对只能查看机翻稿。
+  const roles = rolesOf(d)
+  const role = d.tr.state === '完成' && roles.includes('pr') ? 'pr' : roles[0]
+  const path =
+    role === 'pr' && d.pr.state === '完成'
+      ? d.proofreadPath
+      : d.tr.state === '完成'
+      ? d.translatedPath
+      : d.aiPath
   if (!path) {
     alert('该文件缺少路径标记')
     return
@@ -219,50 +226,64 @@ function open(d: DocTask) {
   router.push(editorUrlForPath(path, d.number, role))
 }
 
+let refreshSeq = 0
 async function refresh() {
-  if (!store.octokitWrapper) return
-  if (loading.value) return
+  const wrapper = store.octokitWrapper
+  if (!wrapper?.userMeta || loading.value) return
+  const seq = ++refreshSeq
   loading.value = true
   error.value = ''
   try {
     const [, issues] = await Promise.all([
-      loadUsers(store.octokitWrapper),
-      store.octokitWrapper.listIssues(WORK_OWNER, WORK_REPO, { state: 'all' }),
+      loadUsers(wrapper),
+      wrapper.listIssues(WORK_OWNER, WORK_REPO, { state: 'all' }),
     ])
+    if (seq !== refreshSeq) return
     const list = (issues as any[]).filter((i) => !i.pull_request)
     archived.value = new Set(
       list.filter(isArchivedIssue).map((i) => i.number as number)
     )
-    docs.value = list.map(docFromIssue)
+    const times = new Map(docs.value.map((d) => [d.title, d.sourceCommitTime]))
+    docs.value = list.map((i) => ({
+      ...docFromIssue(i),
+      sourceCommitTime: times.get(i.title) || undefined,
+    }))
   } catch (e: any) {
-    error.value = `加载失败：${e?.message || e}`
+    if (seq === refreshSeq) error.value = `加载失败：${e?.message || e}`
+  } finally {
+    if (seq === refreshSeq) loading.value = false
   }
-  loading.value = false
 }
 
-// 入库时间一个文件一次请求，只给选中成员的那几十条补，不给全仓补
-watch([who, () => docs.value.length], async () => {
-  if (!who.value || !store.octokitWrapper) return
-  const pending = myDocs.value.filter((d) => d.sourceCommitTime === undefined)
+// 即使刷新前后条数相同，也要为新文件补时间。切换成员或刷新时丢弃旧请求。
+watch([myDocs, loading], async ([rows, busy], _, onCleanup) => {
+  const wrapper = store.octokitWrapper
+  if (!wrapper?.userMeta || busy) return
+  const pending = rows.filter((d) => d.sourceCommitTime === undefined)
   if (!pending.length) return
-  const filled = await fillDocSourceCommitTimes(store.octokitWrapper, pending)
-  const byNumber = new Map(filled.map((d) => [d.number, d.sourceCommitTime]))
-  docs.value = docs.value.map((d) =>
-    byNumber.has(d.number)
-      ? { ...d, sourceCommitTime: byNumber.get(d.number) }
-      : d
-  )
+  let stale = false
+  onCleanup(() => { stale = true })
+  try {
+    const filled = await fillDocSourceCommitTimes(wrapper, pending)
+    if (stale) return
+    const times = new Map(filled.map((d) => [d.number, d.sourceCommitTime]))
+    for (const d of pending) d.sourceCommitTime = times.get(d.number)
+  } catch (e: any) {
+    if (!stale) error.value = `入库时间加载失败：${e?.message || e}`
+  }
 })
 
 watch(
-  () => store.octokitWrapper?.userMeta?.username,
-  (u) => {
-    if (u) refresh()
-  }
+  [() => store.octokitWrapper, () => store.octokitWrapper?.userMeta?.username],
+  () => {
+    refreshSeq++
+    loading.value = false
+    docs.value = []
+    archived.value.clear()
+    refresh()
+  },
+  { immediate: true }
 )
-onMounted(() => {
-  if (store.octokitWrapper?.userMeta) refresh()
-})
 onActivated(() => {
   if (store.octokitWrapper?.userMeta && !docs.value.length) refresh()
 })

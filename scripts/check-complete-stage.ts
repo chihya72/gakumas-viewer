@@ -1,16 +1,22 @@
 // completeStage 实跑检查：假 wrapper 记录提交了哪些文件，不碰网络。
 // 跑法：npm run check:stage
 import {
+  aiCompleteTranslation,
   buildChineseTxt,
   canonicalOperator,
+  claimWorkTrack,
   completeStage,
   draftInfoOf,
   myStatusOf,
   sameWorkUser,
+  loadSourceTimes,
+  parseTrack,
   saveDraft,
   setAssigneeUsers,
+  syncRecordTracks,
   StaleRevisionError,
 } from '../src/helper/workflow'
+import { commitTextFiles } from '../src/helper/work-git'
 
 const b64 = (s) => Buffer.from(s, 'utf8').toString('base64')
 const un = (s) => Buffer.from(s, 'base64').toString('utf8')
@@ -19,24 +25,32 @@ const CSV = 'id,name,text,trans\r\n0001,咲季,あ,啊\r\ninfo,x.txt,,\r\n译者
 
 function makeWrapper({ record, existingOutput }) {
   const commits = []
+  const reads = []
   return {
     commits,
+    reads,
     headers: {},
+    async request(endpoint, args) {
+      if (!endpoint.endsWith('branches/{branch}') || !args._cb)
+        throw new Error('意外请求 ' + endpoint)
+      return { data: { commit: { sha: 'head', commit: { tree: { sha: 'tree' } } } } }
+    },
     async getContent(owner, repo, branch, path) {
+      reads.push({ branch, path })
       if (path.startsWith('records/')) {
         if (!record) throw { response: { status: 404 } }
-        return { content: b64(JSON.stringify(record)) }
+        return { content: b64(JSON.stringify(record)), sha: 'old-record' }
       }
       if (path === 'users.json')
         return {
           content: b64(JSON.stringify({ 悸动: { github: 'kkdou3', qq: '' } })),
         }
       if (existingOutput && path === existingOutput.path)
-        return { content: b64(existingOutput.text) }
+        return { content: b64(existingOutput.text), sha: 'old-output' }
       throw { response: { status: 404 } }
     },
-    async commitFiles(owner, repo, branch, message, files) {
-      commits.push({ message, files })
+    async commitFiles(owner, repo, branch, message, files, retries, head) {
+      commits.push({ message, files, head })
       return 'fakesha'
     },
   }
@@ -70,6 +84,9 @@ const check = (name, cond, extra = '') => {
   const r = await completeStage(w, { ...base, role: 'tr', baseRevision: 3 })
   const files = w.commits[0].files.map((f) => f.path)
   check('版本一致可提交', w.commits.length === 1)
+  check('正式稿及操作者读取与提交使用同一版本',
+    w.commits[0].head.sha === 'head' && w.reads.length === 3 &&
+      w.reads.every((r) => r.branch === w.commits[0].head.sha))
   check(
     '一次提交包含正式稿与记录',
     files.includes(base.sourcePath) &&
@@ -143,6 +160,7 @@ const check = (name, cond, extra = '') => {
   )
   const backup = w.commits[0].files.find((f) => f.path.includes('_backup'))
   check('备份内容是旧稿', un(backup.content) === '旧的正式稿内容')
+  check('备份复用旧稿 blob', backup.sha === 'old-output')
 }
 
 // 5) 内容与现有正式稿完全相同 → 不产生备份
@@ -348,9 +366,120 @@ const check = (name, cond, extra = '') => {
   check('备份是上一版', un(backups[0].content) === '上一版内容')
 }
 
-// 注：commitFiles 的「读 HEAD 加 _cb 破缓存 + 冲突时按路径判断是否重试」没有
-// 自动检查——auth.ts 从 https://esm.sh 导入 Octokit，node 侧打不了包，
-// 为一个用例引入打桩不划算。验证方式：连续两次「中途保存」应当都成功。
+// 草稿也要携带打开页面时看到的正式版本，不能误标成基于最新版本。
+{
+  const w = makeWrapper({ record: { translation: { revision: 3 } } })
+  const error = await saveDraft(w, { ...base, role: 'tr', baseRevision: 2 })
+    .catch((e) => e)
+  check('旧稿中途保存被拒绝', error instanceof StaleRevisionError && !w.commits.length)
+}
+
+// 模拟同一个工单先后被两个用户认领，以及记录写成功后重试同步工单。
+{
+  const doc = { title: base.fileId, number: 1 }
+  const issue = { ...doc, state: 'open', body: '<!-- pr:other:进行中 -->' }
+  const w = makeWrapper({ record: { translation: { state: '待认领' } } })
+  const writes = []
+  w.getIssue = async () => issue
+  w.updateIssue = async (_o, _r, _n, next) => Object.assign(issue, next)
+  w.request = async (endpoint, args) => {
+    if (!endpoint.startsWith('PUT')) throw new Error(endpoint)
+    writes.push(args)
+  }
+  const ok = await claimWorkTrack(w, doc, 'tr', 'tester')
+  check('按原记录版本写入并同步当前工单', ok && writes[0].sha === 'old-record' &&
+    JSON.parse(un(writes[0].content)).translation.operator_github === 'tester' &&
+    parseTrack(issue.body, 'tr').user === 'tester' && parseTrack(issue.body, 'pr').user === 'other')
+  check('旧列表不能抢走他人已认领工序', !await claimWorkTrack(w, doc, 'tr', 'second') && writes.length === 1)
+  issue.body = ''
+  issue.state = 'closed'
+  check('已关闭工单不可再认领', !await claimWorkTrack(w, doc, 'tr', 'second') && writes.length === 1)
+  issue.state = 'open'
+  const saved = makeWrapper({ record: JSON.parse(un(writes[0].content)) })
+  w.getContent = saved.getContent
+  check('记录已被他人认领时不覆盖', !await claimWorkTrack(w, doc, 'tr', 'second'))
+  check('本人可单独重试同步工单', await claimWorkTrack(w, doc, 'tr', 'tester') && writes.length === 1)
+  const updated = await syncRecordTracks(w, doc.title, { user: '', state: '待认领' }, { user: '', state: '待认领' })
+  check('管理页同步工序沿用读取的记录版本', updated && writes.length === 2 && writes[1].sha === 'old-record')
+}
+
+{
+  const doc = {
+    number: 5, aiPath: 'ai_csv/adv/dear/hume/099.csv', translatedPath: base.sourcePath,
+  }
+  const issue = { title: base.fileId, number: 5, state: 'open', body: '<!-- pr:kkdou3:进行中 -->' }
+  const w = makeWrapper({
+    record: { translation: { state: '待认领' } },
+    existingOutput: { path: doc.aiPath, text: CSV },
+  })
+  w.getIssue = async () => issue
+  w.updateIssue = async (_o, _r, _n, next) => Object.assign(issue, next)
+  await aiCompleteTranslation(w, doc, 'kkdou3', '悸动')
+  const record = JSON.parse(un(w.commits[0].files[1].content))
+  check('直接采用机翻时成品和记录只写一次提交',
+    w.commits.length === 1 && w.commits[0].files[0].path === base.sourcePath &&
+    w.commits[0].files[1].path === 'records/' + base.fileId + '.json' &&
+    record.direct_machine_proofread === true && record.translation.state === '完成' &&
+    parseTrack(issue.body, 'tr').state === '完成' && parseTrack(issue.body, 'pr').state === '进行中')
+}
+
+// Git Data 请求使用真实组包逻辑，HTTP 层用内存对象代替。
+{
+  const target = { owner: 'dummy', repo: 'demo', branch: 'main' }
+  const original = { sha: 'head', tree: 'tree' }
+  const files = [
+    { path: 'draft.csv', content: null },
+    { path: 'previous.csv', sha: 'previous', content: b64('旧稿') },
+    { path: 'current.csv', content: b64('旧') },
+    { path: 'current.csv', content: b64('\uFEFF语音🌸\r\n,') },
+  ]
+  const requests = []
+  let diff = [{ filename: 'other.csv' }]
+  const w = {
+    async request(endpoint, args) {
+      requests.push({ endpoint, args })
+      if (endpoint.includes('branches/')) return {
+        data: { commit: { sha: 'next', commit: { tree: { sha: 'next-tree' } } } },
+      }
+      if (endpoint.includes('compare/')) return { data: { files: diff } }
+      if (endpoint.startsWith('PATCH') && requests.length === 3)
+        throw { status: 422 }
+      return { data: { sha: 'result' } }
+    },
+  }
+  await commitTextFiles(w, target, '翻译完成', files, original)
+  const tree = requests[0].args.tree
+  check('一次建树内联文本，保留 BOM、换行，复用备份并删除草稿',
+    tree.length === 3 && tree[0].sha === null && tree[1].sha === 'previous' &&
+    tree[2].content === '\uFEFF语音🌸\r\n,' && !requests.some(r => r.endpoint.includes('blobs')))
+  check('无关路径变更仅在已比较的版本重试', requests.length === 8 &&
+    requests[3].args._cb && requests[4].args.basehead === 'head...next' &&
+    requests[5].args.base_tree === 'next-tree' && requests[6].args.parents[0] === 'next' &&
+    requests[7].args.force === false)
+  for (const conflict of [{ filename: 'current.csv' }, { filename: 'renamed', previous_filename: 'current.csv' }]) {
+    requests.length = 0
+    diff = [conflict]
+    const error = await commitTextFiles(w, target, '校对完成', files, original).catch((e) => e)
+    check('同文件修改或改名不覆盖', error.message?.includes('current.csv') && requests.length === 5)
+  }
+  requests.length = 0
+  diff = Array.from({ length: 300 }, (_, i) => ({ filename: 'other-' + i }))
+  w.getContent = async (_o, _r, ref, path) => ({ sha: path === 'current.csv' ? ref : 'same' })
+  const large = await commitTextFiles(w, target, '校对完成', files, original).catch((e) => e)
+  check('大量变更未列出目标文件仍能发现冲突', large.message?.includes('current.csv') && requests.length === 5)
+}
+
+{
+  let count = 0
+  globalThis.fetch = async () => {
+    count++
+    return { ok: true, json: async () => ({}) }
+  }
+  const pending = loadSourceTimes()
+  check('多个页面并发时共用入库时间清单请求', pending === loadSourceTimes())
+  await pending
+  check('清单载入完成后不再重复请求', await loadSourceTimes() === undefined && count === 1)
+}
 
 // 13) 身份归一：轨道存个人 ID，登录态是 GitHub login
 {

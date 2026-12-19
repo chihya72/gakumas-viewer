@@ -10,11 +10,25 @@
 
     <template v-else>
       <div class="toolbar">
-        <n-button size="small" :loading="loading" @click="refresh()"
+        <n-button
+          size="small"
+          :loading="loading"
+          :disabled="batchBusy || !!busy"
+          @click="refresh()"
           >刷新</n-button
         >
         <span class="me">我：{{ displayUser(me) }}</span>
         <n-checkbox v-model:checked="onlyMine">只看我的</n-checkbox>
+        <n-checkbox
+          v-if="selectable.length"
+          class="mobile-select-all"
+          :checked="allSelected"
+          :indeterminate="someSelected"
+          :disabled="batchBusy || loading"
+          @update:checked="toggleAll"
+        >
+          全选本页
+        </n-checkbox>
         <input
           ref="csvUploadInput"
           class="csv-upload-input"
@@ -22,29 +36,32 @@
           accept=".csv,text/csv"
           @change="onCsvUploadPicked"
         />
-        <template v-if="selected.size">
+        <template v-if="picked.length">
+          <span class="me">本页已选 {{ picked.length }} 个</span>
           <n-button
             size="small"
             type="info"
             :loading="batchBusy"
+            :disabled="!claims.tr.length || !!busy || loading"
             @click="batchClaim('tr')"
           >
-            批量认领翻译({{ selected.size }})
+            批量认领翻译({{ claims.tr.length }})
           </n-button>
           <n-button
             size="small"
             type="info"
             :loading="batchBusy"
+            :disabled="!claims.pr.length || !!busy || loading"
             @click="batchClaim('pr')"
           >
-            批量认领校对({{ selected.size }})
+            批量认领校对({{ claims.pr.length }})
           </n-button>
         </template>
       </div>
 
       <n-alert v-if="error" type="error" :bordered="false">{{ error }}</n-alert>
 
-      <doc-filters v-slot="{ rows: filteredRows, allRows }" :docs="rows">
+      <doc-filters v-slot="{ rows: filteredRows }" :docs="rows" @page="onPage">
         <div v-if="filteredRows.length" class="table-scroll">
           <table class="grid">
             <colgroup>
@@ -58,8 +75,12 @@
               <tr>
                 <th class="sel-col">
                   <n-checkbox
-                    :checked="areAllSelected(allRows)"
-                    @update:checked="(v: boolean) => toggleAll(v, allRows)"
+                    aria-label="全选本页可认领的文件"
+                    title="全选本页可认领的文件"
+                    :checked="allSelected"
+                    :indeterminate="someSelected"
+                    :disabled="!selectable.length || batchBusy || loading"
+                    @update:checked="toggleAll"
                   />
                 </th>
                 <th>入库</th>
@@ -77,7 +98,9 @@
                 <td class="sel-col">
                   <n-checkbox
                     :checked="selected.has(d.number)"
-                    @update:checked="(v: boolean) => toggleSel(d.number, v)"
+                    :disabled="!canSelect(d) || batchBusy || loading"
+                    :aria-label="d.title"
+                    @update:checked="(v: boolean) => toggle(d.number, v)"
                   />
                 </td>
                 <td class="source-time">
@@ -110,10 +133,10 @@
                       下载机翻CSV
                     </n-button>
                     <n-button
-                      v-if="d.tr.state === '待认领'"
+                      v-if="canClaim(d, 'tr')"
                       size="tiny"
                       type="info"
-                      :disabled="busy === d.number"
+                      :disabled="!!busy || batchBusy || loading"
                       @click="claim(d, 'tr')"
                     >
                       {{ busy === d.number ? busyText : '认领' }}
@@ -122,7 +145,7 @@
                       v-if="canAiComplete(d)"
                       size="tiny"
                       type="warning"
-                      :disabled="busy === d.number"
+                      :disabled="!!busy || batchBusy || loading"
                       @click="aiComplete(d)"
                     >
                       {{ busy === d.number ? busyText : '采用AI稿' }}
@@ -139,7 +162,7 @@
                       v-if="sameWorkUser(d.tr.user, me) && d.tr.state === '进行中'"
                       size="tiny"
                       type="primary"
-                      :disabled="busy === d.number"
+                      :disabled="!!busy || batchBusy || loading"
                       @click="pickCsvUpload(d, 'tr')"
                     >
                       {{ busy === d.number ? busyText : '上传翻译CSV' }}
@@ -194,10 +217,10 @@
                       重新校对
                     </n-button>
                     <n-button
-                      v-if="d.pr.state === '待认领'"
+                      v-if="canClaim(d, 'pr')"
                       size="tiny"
                       type="info"
-                      :disabled="busy === d.number"
+                      :disabled="!!busy || batchBusy || loading"
                       @click="claim(d, 'pr')"
                     >
                       {{ busy === d.number ? busyText : '认领' }}
@@ -222,7 +245,7 @@
                       "
                       size="tiny"
                       type="primary"
-                      :disabled="busy === d.number"
+                      :disabled="!!busy || batchBusy || loading"
                       @click="pickCsvUpload(d, 'pr')"
                     >
                       {{ busy === d.number ? busyText : '上传校对CSV' }}
@@ -251,6 +274,7 @@ import { NButton, NTag, NEmpty, NAlert, NCheckbox } from 'naive-ui'
 import { store } from '../../store'
 import PushHeader from '../translate/push/PushHeader.vue'
 import DocFilters from './DocFilters.vue'
+import { canClaim, useDocumentPage } from './useDocumentPage'
 import FileSaver from 'file-saver'
 import { displayUser, loadUsers } from '../../helper/users'
 import { extractInfoFromCsvText, type CsvDataLine } from '../../helper/csv'
@@ -265,13 +289,11 @@ import {
   aiCompleteTranslation,
   isArchivedIssue,
   sameWorkUser,
-  sortBySourceCommitTime,
+  claimWorkTrack,
   applyTrack,
   editorUrlForPath,
   completeStage,
-  updateWorkRecord,
   validateRowsHtmlTags,
-  workRawUrl,
   type DocTask,
   type TrackKey,
   type TrackState,
@@ -287,53 +309,59 @@ const docs = ref<DocTask[]>([])
 const csvUploadInput = ref<HTMLInputElement | null>(null)
 const pendingUpload = ref<{ d: DocTask; role: TrackKey } | null>(null)
 const busyText = ref('')
-let refreshSeq = 0
 const activatedRefresh = () => {
-  if (!busy.value && !batchBusy.value) refresh(docs.value.length === 0)
+  if (!busy.value && !batchBusy.value) refresh()
 }
-// 多选（批量认领用）
-const selected = ref<Set<number>>(new Set())
+const canSelect = (d: DocTask) => canClaim(d, 'tr') || canClaim(d, 'pr')
+const {
+  selectable,
+  selected,
+  picked,
+  allSelected,
+  someSelected,
+  toggle,
+  toggleAll,
+  onPage,
+} = useDocumentPage(
+  (page) => fillDocStageCommitTimes(store.octokitWrapper, page),
+  canSelect
+)
+const claims = computed(() => ({
+  tr: picked.value.filter((d) => canClaim(d, 'tr')),
+  pr: picked.value.filter((d) => canClaim(d, 'pr')),
+}))
 
-function areAllSelected(visible: DocTask[]) {
-  return (
-    visible.length > 0 && visible.every((d) => selected.value.has(d.number))
-  )
-}
-function toggleSel(n: number, v: boolean) {
-  const s = new Set(selected.value)
-  if (v) s.add(n)
-  else s.delete(n)
-  selected.value = s
-}
-function toggleAll(v: boolean, visible: DocTask[]) {
-  const next = new Set(selected.value)
-  visible.forEach((d) => (v ? next.add(d.number) : next.delete(d.number)))
-  selected.value = next
-}
-
-// 批量认领：只处理该轨仍为"待认领"的行，其余静默跳过
+// 点击时固定本页目标，避免异步认领期间翻页或筛选改变本次操作。
 async function batchClaim(k: TrackKey) {
-  if (!store.octokitWrapper) return
+  const wrapper = store.octokitWrapper
+  const targets = claims.value[k]
+  if (
+    !wrapper ||
+    busy.value ||
+    loading.value ||
+    batchBusy.value ||
+    !targets.length
+  )
+    return
   batchBusy.value = true
   let done = 0
   try {
-    for (const d of rows.value) {
-      if (!selected.value.has(d.number)) continue
-      if (d[k].state !== '待认领') continue
-      await applyTrack(store.octokitWrapper, d.number, k, {
-        user: me.value,
-        state: '进行中',
-      })
-      done++
+    for (const d of targets) {
+      if (wrapper !== store.octokitWrapper) throw new Error('登录账号已变化')
+      if (await claimWorkTrack(wrapper, d, k, me.value)) done++
+      toggle(d.number, false)
     }
-    selected.value = new Set()
+    toggleAll(false)
     await refresh()
-    alert(`批量认领${k === 'tr' ? '翻译' : '校对'}完成：${done} 个`)
+    const skipped = targets.length - done
+    const note = skipped ? `，${skipped} 个状态已变化，已跳过` : ''
+    alert(`批量认领${k === 'tr' ? '翻译' : '校对'}完成：${done} 个${note}`)
   } catch (e: any) {
     alert(`批量认领中断：${e?.message || e}（已完成 ${done} 个）`)
     await refresh()
+  } finally {
+    batchBusy.value = false
   }
-  batchBusy.value = false
 }
 
 // 直接校对 AI 机翻稿：译者与校对者均记为当前用户
@@ -407,45 +435,28 @@ function showPrStatus(d: DocTask) {
   )
 }
 
-async function refresh(includeTimes = false) {
-  if (!store.octokitWrapper) return
-  if (loading.value) return
-  const seq = ++refreshSeq
+async function refresh() {
+  const wrapper = store.octokitWrapper
+  if (!wrapper?.userMeta || loading.value) return
   loading.value = true
   error.value = ''
   try {
     const [, issues] = await Promise.all([
-      loadUsers(store.octokitWrapper),
-      store.octokitWrapper.listIssues(WORK_OWNER, WORK_REPO),
+      loadUsers(wrapper),
+      wrapper.listIssues(WORK_OWNER, WORK_REPO),
     ])
-    const oldTimes = new Map(docs.value.map((d) => [d.number, d]))
-    docs.value = (issues as any[])
+    const loaded = (issues as any[])
       .filter((i) => !i.pull_request && !isArchivedIssue(i))
       .map(docFromIssue)
-      .map((d) => {
-        const old = oldTimes.get(d.number)
-        return {
-          ...d,
-          sourceCommitTime: old?.sourceCommitTime,
-          trCsvTime: old?.trCsvTime,
-          prCsvTime: old?.prCsvTime,
-        }
-      })
-      .sort(sortBySourceCommitTime)
-    if (includeTimes) fillCommitTimes(seq)
+    // 先确定入库日期，再显示可全选的列表。完成时间只查当前页。
+    const grouped = await fillDocSourceCommitTimes(wrapper, loaded)
+    if (wrapper === store.octokitWrapper) docs.value = grouped
   } catch (e: any) {
-    error.value = `加载失败：${e?.message || e}（确认工作仓库存在且有权限）`
+    if (wrapper === store.octokitWrapper)
+      error.value = `加载失败：${e?.message || e}（确认工作仓库存在且有权限）`
+  } finally {
+    if (wrapper === store.octokitWrapper) loading.value = false
   }
-  loading.value = false
-}
-
-async function fillCommitTimes(seq: number) {
-  const w = store.octokitWrapper
-  if (!w) return
-  const docsWithSourceTime = await fillDocSourceCommitTimes(w, docs.value)
-  const docsWithTimes = await fillDocStageCommitTimes(w, docsWithSourceTime)
-  if (seq !== refreshSeq) return
-  docs.value = docsWithTimes
 }
 
 async function downloadCsvPath(path: string, title: string, label: string) {
@@ -513,7 +524,10 @@ async function onCsvUploadPicked(e: Event) {
 }
 
 async function uploadCsv(d: DocTask, role: TrackKey, file: File) {
-  if (!store.octokitWrapper) return
+  const wrapper = store.octokitWrapper
+  const operator = me.value
+  if (!wrapper || !operator || busy.value || batchBusy.value) return
+  let committed = false
   const label = role === 'tr' ? '翻译' : '校对'
   const sourcePath = role === 'tr' ? d.aiPath : d.translatedPath
   const targetPath = role === 'tr' ? d.translatedPath : d.proofreadPath
@@ -521,7 +535,7 @@ async function uploadCsv(d: DocTask, role: TrackKey, file: File) {
   busyText.value = role === 'tr' ? '翻译上传中' : '校对上传中'
   try {
     const [baseFile, text] = await Promise.all([
-      store.octokitWrapper.getContent(
+      wrapper.getContent(
         WORK_OWNER,
         WORK_REPO,
         WORK_BRANCH,
@@ -544,27 +558,28 @@ async function uploadCsv(d: DocTask, role: TrackKey, file: File) {
       )
     // 与编辑器走同一个事务：正式稿、备份、记录、校对 TXT 一次提交。
     // 这里没有「打开时的版本」，传 -1 跳过 CAS——上传前已校验过日语原文一致。
-    await completeStage(store.octokitWrapper, {
+    if (wrapper !== store.octokitWrapper) throw new Error('登录账号已变化')
+    await completeStage(wrapper, {
       fileId: d.title,
       role,
       sourcePath: targetPath,
       contentB64: utf8ToBase64(text),
-      operatorGithub: me.value,
+      operatorGithub: operator,
       // 署名行始终记翻译轨的人：上传译稿记自己，上传校对稿沿用现有译者
-      translatorDisplay: displayUser(role === 'tr' ? me.value : d.tr.user),
+      translatorDisplay: displayUser(role === 'tr' ? operator : d.tr.user),
       baseRevision: -1,
     })
-    await applyTrack(store.octokitWrapper, d.number, role, {
-      user: me.value,
+    committed = true
+    await applyTrack(wrapper, d.number, role, {
+      user: operator,
       state: '完成',
     })
     await refresh()
     alert(`${label}CSV上传完成`)
   } catch (e: any) {
     const msg = e?.message || e
-    alert(
-      String(msg).includes('禁止上传') ? msg : `${label}CSV上传失败：${msg}`
-    )
+    if (committed) alert(`${d.title} 已提交，但工单状态更新失败：${msg}`)
+    else alert(String(msg).includes('禁止上传') ? msg : `${label}CSV上传失败：${msg}`)
   }
   busy.value = null
   busyText.value = ''
@@ -592,39 +607,32 @@ function open(d: DocTask, role?: TrackKey) {
 
 // 认领某轨：写 我:进行中（不自动跳转，认领后自己点"打开"）
 async function claim(d: DocTask, k: TrackKey) {
-  if (!store.octokitWrapper) return
+  if (!store.octokitWrapper || busy.value || batchBusy.value || loading.value)
+    return
   busy.value = d.number
   busyText.value = '认领中'
   try {
-    await updateWorkRecord(
-      store.octokitWrapper,
-      d.title,
-      k,
-      me.value,
-      '',
-      '进行中'
-    )
-    await applyTrack(store.octokitWrapper, d.number, k, {
-      user: me.value,
-      state: '进行中',
-    })
-    await refresh()
+    const claimed = await claimWorkTrack(store.octokitWrapper, d, k, me.value)
+    if (!claimed) alert('该文件的认领状态已变化，已跳过。')
   } catch (e: any) {
     alert(`认领失败：${e?.message || e}`)
+  } finally {
+    await refresh()
+    busy.value = null
+    busyText.value = ''
   }
-  busy.value = null
-  busyText.value = ''
 }
 
 watch(
   () => store.octokitWrapper?.userMeta?.username,
   (u) => {
-    if (u) refresh(true)
+    docs.value = []
+    toggleAll(false)
+    loading.value = false
+    if (u) refresh()
   }
 )
-onMounted(() => {
-  if (store.octokitWrapper?.userMeta) refresh(true)
-})
+onMounted(refresh)
 onActivated(activatedRefresh)
 </script>
 
@@ -653,6 +661,9 @@ export default {
   margin: 10px 0;
 }
 .csv-upload-input {
+  display: none;
+}
+.toolbar .mobile-select-all {
   display: none;
 }
 .me {
@@ -804,6 +815,10 @@ export default {
 }
 
 @media (max-width: 720px) {
+  .toolbar .mobile-select-all {
+    display: inline-flex;
+  }
+
   .toolbar {
     gap: 8px;
   }

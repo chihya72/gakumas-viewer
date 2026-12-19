@@ -42,7 +42,7 @@
       下一页
     </n-button>
   </div>
-  <!-- rows：当前页，用来渲染；allRows：筛选后全部，批量操作用它，别被翻页缩了范围 -->
+  <!-- rows 和 page 事件只含本页，allRows 留给管理页明确标注的跨页操作。 -->
   <slot :rows="pagedRows" :all-rows="filteredRows" />
 </template>
 
@@ -81,7 +81,8 @@ const search = ref('')
 const route = useRoute()
 const router = useRouter()
 // 页码存在 URL 的 ?d=YYYY-MM-DD，刷新和分享链接都能回到同一页
-const page = computed(() => String(route.query.d || ''))
+// 未指定日期默认看最新一页，显式 ?d= 才查看“未知时间”页。
+const page = computed(() => route.query.d)
 
 const storyOptions = [
   { label: '全部剧情', value: 'all' },
@@ -110,7 +111,11 @@ const filteredRows = computed(() =>
 )
 
 // 当前页的行抛给父组件，让"完成时间"这类按行发请求的数据只查看得见的那一页
-const emit = defineEmits<{ (e: 'page', rows: DocTask[]): void }>()
+const emit = defineEmits<{
+  (e: 'page', rows: DocTask[]): void
+  (e: 'filter-change'): void
+}>()
+watch([story, status, search], () => emit('filter-change'))
 
 const dateGroups = computed<[string, DocTask[]][]>(() =>
   props.paged ? groupDocsByDate(filteredRows.value) : [['', filteredRows.value]]
@@ -128,7 +133,7 @@ watch(pagedRows, (rows) => emit('page', rows), { immediate: true })
 function go(step: number) {
   const key = dateGroups.value[activeIndex.value + step]?.[0]
   if (key === undefined) return
-  router.replace({ query: { ...route.query, d: key || undefined } })
+  router.replace({ query: { ...route.query, d: key } })
 }
 </script>
 

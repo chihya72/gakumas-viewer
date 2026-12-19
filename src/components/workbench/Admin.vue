@@ -194,21 +194,31 @@
         </div>
       </div>
       <p class="sort-hint">
-        按原文入库日分页，新的在前；页内按文件名排序。勾选框作用于当前筛选的全部文件，不限本页。
+        表头只全选本页。跨页操作请单独选择全部筛选结果。更改筛选条件会清空勾选。
       </p>
       <doc-filters
         v-slot="{ rows: filteredRows, allRows }"
         :docs="docs"
         :archived-numbers="archived"
+        @page="onPage"
+        @filter-change="clearSelection"
       >
+        <div v-if="allRows.length > filteredRows.length" class="batch-actions">
+          <n-button size="small" @click="selectAcrossPages(allRows)">跨页选择全部筛选结果（不含存档）</n-button>
+          <span v-if="acrossPages && selectedCount">已跨页选择 {{ selectedCount }} 个文件</span>
+          <n-button v-if="selectedCount" size="small" @click="clearSelection">清空已选</n-button>
+        </div>
         <div v-if="filteredRows.length" class="table-scroll">
           <table class="grid docs">
             <thead>
               <tr>
                 <th class="pick-col">
                   <n-checkbox
-                    :checked="areAllSelectableSelected(allRows)"
-                    @update:checked="(v: boolean) => toggleAll(v, allRows)"
+                    aria-label="全选本页未存档文件"
+                    :checked="areAllSelectableSelected(filteredRows)"
+                    :indeterminate="!areAllSelectableSelected(filteredRows) && filteredRows.some((d: DocTask) => selected.has(d.number))"
+                    :disabled="filteredRows.every(isArchived)"
+                    @update:checked="(v: boolean) => toggleAll(v, filteredRows)"
                   />
                 </th>
                 <th>入库</th>
@@ -371,6 +381,7 @@ const error = ref('')
 const docs = ref<DocTask[]>([])
 const archived = ref<Set<number>>(new Set())
 const selected = ref<Set<number>>(new Set())
+const acrossPages = ref(false)
 const userRows = ref<UserRow[]>([])
 const myName = ref('')
 const uploadFile = ref<File | null>(null)
@@ -429,6 +440,21 @@ function toggleSelected(n: number, v: boolean) {
   const next = new Set(selected.value)
   v ? next.add(n) : next.delete(n)
   selected.value = next
+  if (!next.size) acrossPages.value = false
+}
+function clearSelection() {
+  selected.value = new Set()
+  acrossPages.value = false
+}
+function onPage(rows: DocTask[]) {
+  if (!acrossPages.value && selected.value.size) {
+    selected.value = new Set(rows.filter((d) => selected.value.has(d.number)).map((d) => d.number))
+  }
+}
+function selectAcrossPages(rows: DocTask[]) {
+  clearSelection()
+  toggleAll(true, rows)
+  acrossPages.value = !!selected.value.size
 }
 function areAllSelectableSelected(visible: DocTask[]) {
   const selectable = visible.filter((d) => !isArchived(d))
@@ -443,6 +469,7 @@ function toggleAll(v: boolean, visible: DocTask[]) {
     .filter((d) => !isArchived(d))
     .forEach((d) => (v ? next.add(d.number) : next.delete(d.number)))
   selected.value = next
+  if (!next.size) acrossPages.value = false
 }
 
 async function refresh() {
@@ -473,7 +500,7 @@ async function refresh() {
       await fillDocSourceCommitTimes(store.octokitWrapper, loaded)
     ).sort((a, b) => a.title.localeCompare(b.title))
     archived.value = nextArchived
-    selected.value = new Set()
+    clearSelection()
     lastRefreshAt = Date.now()
   } catch (e: any) {
     error.value = `加载失败：${e?.message || e}`
@@ -542,7 +569,7 @@ async function workFileExists(w: any, path: string): Promise<boolean> {
 // 正式生成一份（校对稿 + 校对 TXT + 记录一次提交），而不是只翻状态位——否则会造出
 // 「完成却无成品」（下载 CSV/TXT 为空、Bot 也同步不到，正是之前 9 篇 pstory 的成因）。
 async function persistDoc(w: any, d: DocTask) {
-  await updateTracks(w, d.number, d.tr, d.pr, displayUser(d.tr.user))
+  // 先保存需要生成的成品。缺少翻译稿或写入失败时，不能先关闭工单。
   if (d.pr.state === '完成' && !(await workFileExists(w, d.proofreadPath))) {
     let src: { content: string }
     try {
@@ -567,6 +594,7 @@ async function persistDoc(w: any, d: DocTask) {
     })
   }
   await syncRecordTracks(w, d.title, d.tr, d.pr)
+  await updateTracks(w, d.number, d.tr, d.pr, displayUser(d.tr.user))
 }
 
 async function saveDoc(d: DocTask) {
@@ -629,9 +657,10 @@ async function batchSave() {
 
 function onUploadFile(e: Event) {
   const file = (e.target as HTMLInputElement).files?.[0] || null
+  const previousTitle = uploadFile.value?.name.replace(/\.csv$/i, '')
   uploadFile.value = file
-  if (file && !uploadTitle.value)
-    uploadTitle.value = file.name.replace(/\.csv$/i, '')
+  if (!uploadTitle.value || uploadTitle.value === previousTitle)
+    uploadTitle.value = file?.name.replace(/\.csv$/i, '') || ''
 }
 
 async function uploadDoc() {

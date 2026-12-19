@@ -27,7 +27,7 @@ import {
   Download,
   // Share,
 } from '@vicons/carbon'
-import { ref, onActivated, onMounted, nextTick, computed, watch, h } from 'vue'
+import { ref, onMounted, nextTick, computed, watch, h } from 'vue'
 import type { Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
@@ -40,7 +40,7 @@ import {
   WORK_OWNER,
   WORK_REPO,
   TRACK_LABEL,
-  parseTrack,
+  docFromIssue,
   myStatusOf,
   applyTrack,
   StaleRevisionError,
@@ -75,10 +75,6 @@ const notification = useNotification()
 
 const REMOTE = DataSource.Remote
 const BROWSER = DataSource.Browser
-
-const routeQuery = computed(() => {
-  return route.query
-})
 
 const renderIcon = (icon: Component) => {
   return () => {
@@ -156,6 +152,7 @@ const issueNumber = computed(() => {
   return route.query.issue && !isNaN(n) ? n : null
 })
 const isWorkFile = computed(() => {
+  if (!issueNumber.value) return false
   try {
     parseGithubBlobUrl(store.sourceUrl)
     return true
@@ -177,58 +174,73 @@ const baseRevision = ref(-1)
 // （proofread_csv/adv/pstory/003/hski/final-failure-01.csv 的 basename 只是 final-failure-01），
 // 用它当 file_id 会把记录写到不存在的工单上。
 const workTitle = ref('')
+let statusVersion = 0
+let contentReady = Promise.resolve(false)
 async function loadWorkStatus() {
+  const version = ++statusVersion
+  const wrapper = store.octokitWrapper
+  const issueId = issueNumber.value
   trUser.value = ''
   baseRevision.value = -1
   workTitle.value = ''
   workStatus.value = { activeRole: null, blocked: false, blockMsg: '' }
   workStatusLoaded.value = false
-  if (!issueNumber.value || !store.octokitWrapper?.userMeta) {
+  store.readOnly = isWorkFile.value
+  if (
+    route.path !== '/translate' ||
+    !issueId ||
+    !wrapper?.userMeta ||
+    !isWorkFile.value ||
+    route.hash.slice(1) !== store.sourceUrl
+  ) {
     workStatusLoaded.value = true
     return
   }
   try {
-    const issue = await store.octokitWrapper.getIssue(
-      WORK_OWNER,
-      WORK_REPO,
-      issueNumber.value
+    const issue = await wrapper.getIssue(WORK_OWNER, WORK_REPO, issueId)
+    if (version !== statusVersion) return
+    const doc = docFromIssue(issue)
+    const { owner, repo, branch, path } = parseGithubBlobUrl(store.sourceUrl)
+    if (
+      owner !== WORK_OWNER ||
+      repo !== WORK_REPO ||
+      branch !== WORK_BRANCH ||
+      ![doc.aiPath, doc.translatedPath, doc.proofreadPath].includes(path)
     )
+      throw new Error('文件路径与工单不符，请从工作台重新打开')
     const role = route.query.role
-    workTitle.value = issue.title
-    trUser.value = parseTrack(issue.body, 'tr').user
-    workStatus.value = myStatusOf(
-      parseTrack(issue.body, 'tr'),
-      parseTrack(issue.body, 'pr'),
+    const status = myStatusOf(
+      doc.tr,
+      doc.pr,
       me.value,
       role === 'tr' || role === 'pr' ? role : undefined
     )
-    const active = workStatus.value.activeRole
-    if (active) {
-      // 必须走 API 直读：raw.githubusercontent 会无视查询串继续返回缓存，
-      // 刚提交完再打开就会读到旧 revision，提交时被自己的 CAS 判成冲突。
-      const record = await fetchRecordForWrite(
-        store.octokitWrapper,
-        issue.title
-      )
+    if (status.activeRole) {
+      const active = status.activeRole
+      // 从 API 读取版本，避免 raw 缓存把自己的上次提交误判为冲突。
+      const record = await fetchRecordForWrite(wrapper, issue.title)
+      if (version !== statusVersion) return
       const key = active === 'tr' ? 'translation' : 'proofread'
-      baseRevision.value = Number((record as any)?.[key]?.revision || 0)
-      await prepareDraft(record, active)
+      baseRevision.value = Number(record[key]?.revision || 0)
+      await prepareDraft(record, active, version)
+      if (version !== statusVersion) return
     }
-  } catch {
-    /* 未登录/无 issue 时静默 */
+    workTitle.value = issue.title
+    trUser.value = doc.tr.user
+    workStatus.value = status
+    store.readOnly = !status.activeRole || status.blocked || !!status.finished
+  } catch (e: any) {
+    if (version === statusVersion)
+      notification.error({
+        content: '工单加载失败：' + (e?.message || e),
+        duration: 5000,
+      })
   } finally {
-    store.readOnly =
-      isWorkFile.value &&
-      (!workStatus.value.activeRole ||
-        workStatus.value.blocked ||
-        !!workStatus.value.finished)
-    workStatusLoaded.value = true
+    if (version === statusVersion) workStatusLoaded.value = true
   }
 }
-// 草稿恢复：正式内容装载完成后才能覆盖，否则会被随后的装载冲掉，
-// 所以先暂存文本，等编辑器 isLoading 落回 false 再应用。
-const pendingDraft = ref<string | null>(null)
-async function prepareDraft(record: any, role: TrackKey) {
+
+async function prepareDraft(record: any, role: TrackKey, version: number) {
   const info = draftInfoOf(record, role, me.value)
   if (!info) return
   if (!info.mine) {
@@ -246,37 +258,40 @@ async function prepareDraft(record: any, role: TrackKey) {
     return
   }
   try {
-    const file = await store.octokitWrapper!.getContent(
-      WORK_OWNER,
-      WORK_REPO,
-      WORK_BRANCH,
-      info.path,
-      true
-    )
-    pendingDraft.value = base64ToUtf8((file as any).content)
-    draftSavedAt.value = info.timestamp
-    // 状态查询可能比内容装载慢：此时 isLoading 早已是 false，watch 不会再触发，
-    // 所以这里直接尝试一次；装载还在进行则交给 watch。
-    applyPendingDraft()
-  } catch {
-    // 记录里有元信息但文件已不在，忽略
+    // 同时等正式稿和草稿就绪，已切换文件、工序或账号时不再恢复。
+    const [loaded, file] = await Promise.all([
+      contentReady,
+      store.octokitWrapper!.getContent(
+        WORK_OWNER,
+        WORK_REPO,
+        WORK_BRANCH,
+        info.path,
+        true
+      ),
+    ])
+    if (!loaded || version !== statusVersion || !communication.value) return
+    communication.value.applyCsvText(base64ToUtf8((file as any).content))
+    notification.info({
+      content: `已恢复中途保存的草稿（${formatGmt8(info.timestamp)}）`,
+      duration: 3000,
+    })
+  } catch (e: any) {
+    if (version === statusVersion)
+      notification.warning({
+        content: '草稿未恢复：' + (e?.message || e),
+        duration: 5000,
+      })
   }
 }
-const draftSavedAt = ref('')
-function applyPendingDraft() {
-  const c = communication.value
-  if (!c || c.isLoading || !pendingDraft.value) return
-  c.applyCsvText(pendingDraft.value)
-  pendingDraft.value = null
-  notification.info({
-    content: `已恢复中途保存的草稿（${formatGmt8(draftSavedAt.value)}）`,
-    duration: 3000,
-  })
-}
-watch(() => communication.value?.isLoading, applyPendingDraft)
 
 const savingDraft = ref(false)
+const completing = ref(false)
+const importing = ref(false)
+const busy = computed(
+  () => savingDraft.value || completing.value || importing.value
+)
 async function onSaveDraft() {
+  if (busy.value || !workStatusLoaded.value || store.readOnly) return
   const role = workStatus.value.activeRole
   if (!role || !issueNumber.value || !store.octokitWrapper) return
   if (!communication.value) return
@@ -286,11 +301,9 @@ async function onSaveDraft() {
   savingDraft.value = true
   try {
     const { path } = parseGithubBlobUrl(store.sourceUrl)
-    const title =
-      workTitle.value ||
-      (store.csvFilename || path.split('/').pop() || '').replace(/\.csv$/, '')
     const { draftRevision } = await saveDraft(store.octokitWrapper, {
-      fileId: title,
+      fileId: workTitle.value,
+      baseRevision: baseRevision.value,
       role,
       sourcePath: path,
       contentB64: content,
@@ -302,8 +315,9 @@ async function onSaveDraft() {
     })
   } catch (e: any) {
     alert(`中途保存失败：${e?.message || e}`)
+  } finally {
+    savingDraft.value = false
   }
-  savingDraft.value = false
 }
 
 // 底部按钮文案：有角色→翻译完成/校对完成；校对被挡→待翻译完成；否则→保存
@@ -340,6 +354,7 @@ function prepareContent(): boolean {
   return true
 }
 async function onCompleteClick() {
+  if (busy.value || !workStatusLoaded.value) return
   if (workStatus.value.blocked) {
     alert(workStatus.value.blockMsg)
     return
@@ -354,156 +369,165 @@ async function onCompleteClick() {
     alert('未认领当前工序，不能提交')
     return
   }
-  const ok = prepareContent()
   const role = workStatus.value.activeRole
-  const content = store.base64content
-  if (role && ok && issueNumber.value && store.octokitWrapper && content) {
-    const { path } = parseGithubBlobUrl(store.sourceUrl)
-    const title =
-      workTitle.value ||
-      (store.csvFilename || path.split('/').pop() || '').replace(/\.csv$/, '')
-    // 正式稿、备份、记录、校对 TXT 一次提交；旧稿覆盖新稿会被拒
-    try {
-      await completeStage(store.octokitWrapper, {
-        fileId: title,
-        role,
-        sourcePath: path,
-        contentB64: content,
-        operatorGithub: me.value,
-        // 署名行记翻译轨的人：完成翻译记自己，完成校对沿用现有译者（无则记自己）
-        translatorDisplay: displayUser(
-          role === 'tr' ? me.value : trUser.value || me.value
-        ),
-        baseRevision: baseRevision.value,
-      })
-    } catch (e: any) {
+  const issueId = issueNumber.value
+  const wrapper = store.octokitWrapper
+  const operator = me.value
+  const title = workTitle.value
+  const version = statusVersion
+  if (!issueId || !wrapper || !prepareContent() || !store.base64content) return
+  const { path } = parseGithubBlobUrl(store.sourceUrl)
+  completing.value = true
+  let committed = false
+  try {
+    await completeStage(wrapper, {
+      fileId: title,
+      role,
+      sourcePath: path,
+      contentB64: store.base64content,
+      operatorGithub: operator,
+      translatorDisplay: displayUser(
+        role === 'tr' ? operator : trUser.value || operator
+      ),
+      baseRevision: baseRevision.value,
+    })
+    committed = true
+    // 用户可能已切到别的工单，状态仍然只更新此次提交的工单。
+    await applyTrack(wrapper, issueId, role, { user: operator, state: '完成' })
+    notification.success({
+      content: `${title} ${TRACK_LABEL[role]}已完成`,
+      duration: 2000,
+    })
+    if (version === statusVersion && route.path === '/translate')
+      router.push('/')
+  } catch (e: any) {
+    if (committed) {
+      alert(
+        `${title} 文件已提交，但工单 #${issueId} 状态更新失败：${
+          e?.message || e
+        }。请刷新工作台核对。`
+      )
+    } else {
       alert(
         e instanceof StaleRevisionError
           ? e.message
           : `${TRACK_LABEL[role]}提交失败：${e?.message || e}`
       )
-      return
     }
-    await applyTrack(store.octokitWrapper, issueNumber.value, role, {
-      user: me.value,
-      state: '完成',
-    })
-    notification.success({
-      content: `${TRACK_LABEL[role]}已完成`,
-      duration: 2000,
-    })
-    router.push('/')
+  } finally {
+    completing.value = false
   }
 }
+
+// 在当前路由的内容加载启动后读取工单，合并同一轮的文件、角色和账号变化。
 watch(
-  [issueNumber, () => store.sourceUrl, me, () => route.query.role],
-  loadWorkStatus
+  [
+    () => route.path,
+    issueNumber,
+    () => route.query.role,
+    me,
+    () => communication.value?.loadVersion,
+  ],
+  loadWorkStatus,
+  { flush: 'post' }
+)
+onMounted(loadDataFromLocation)
+watch(
+  [
+    () => route.path,
+    () => route.hash,
+    issueNumber,
+    () => route.query.role,
+    () => route.query.forceReload,
+  ],
+  (
+    [path, hash, issue, role, reload],
+    [oldPath, oldHash, oldIssue, oldRole]
+  ) => {
+    if (path !== '/translate' || !hash) return
+    if (
+      reload ||
+      path !== oldPath ||
+      issue !== oldIssue ||
+      role !== oldRole ||
+      (hash !== oldHash && route.query.source === DataSource.Remote)
+    ) {
+      loadDataFromLocation()
+    }
+  }
 )
 
-// onMounted and watch controls when to reload data
-// if this page is never loaded, onMounted will activate to load data from location url
-onMounted(() => {
-  loadDataFromLocation()
-  loadWorkStatus()
-})
-onActivated(loadWorkStatus)
-// if this page has been loaded for once, use watch to detect when to reload
-// currently, the reload flag is used when clicking a history save at home page
-watch(routeQuery, async (newQuery) => {
-  if (newQuery.forceReload) {
-    // delete route.query.forceReload
-    // removeForceReloadParamInSearch()
-    await loadDataFromLocation()
-  }
-})
-
-async function loadDataFromLocation() {
-  if (!route.hash) return
-  const source = route.query?.source as DataSource | undefined
-  // storage id, should be jsonUrl
-  const id = route.hash.substring(1)
-  if (source === DataSource.Browser) {
-    // store.currentMode = DataMode.History
-    // why push, use replace is also ok
-    nextTick(() => loadDataFromLocalStorage(id))
-  }
-  // TODO: specify certain mode
-  else if (source === DataSource.Remote) {
-    nextTick(() => loadDataFromEncodedUrl(id))
-  } else if (source === undefined) {
-    // if source is not specified, load from storage with priority
-    if (store.saves.saveDict[id]) {
+function loadDataFromLocation() {
+  if (!route.hash || !communication.value) return
+  const id = route.hash.slice(1)
+  let source = route.query.source as DataSource | undefined
+  if (!source) {
+    source = store.saves.getItem(id) ? DataSource.Browser : DataSource.Remote
+    if (source === DataSource.Browser) {
       notification.info({
         content: t('translate.loadHistoryInfo'),
         duration: 1000,
       })
-      nextTick(() => loadDataFromLocalStorage(id))
-    } else {
-      nextTick(() => loadDataFromEncodedUrl(id))
     }
-  } else {
-    console.error(`unexpected source: ${source}`)
   }
-}
-
-async function loadDataFromLocalStorage(id: string) {
-  router.replace({
-    path: route.path,
-    query: {
-      source: DataSource.Browser,
-    },
-    hash: route.hash,
-  })
   csvUrl.value = id
-  await communication.value?.loadDataFromSourceInput(id, DataSource.Browser)
-}
-
-// load data from csv (remote) url
-async function loadDataFromEncodedUrl(encodedSrcUrl: string) {
-  // csvUrl.value = decodeURIComponent(encodedSrcUrl)
-  csvUrl.value = encodedSrcUrl
-  await communication.value?.loadDataFromSourceInput(
-    encodedSrcUrl,
-    DataSource.Remote
-  )
-  router.replace({
-    path: route.path,
-    hash: `#${encodedSrcUrl}`,
-    query: {
-      source: DataSource.Remote,
-      // 保留工作台带来的身份参数，否则底部按钮/只读判定失效
-      ...(route.query.issue ? { issue: route.query.issue } : {}),
-      ...(route.query.role ? { role: route.query.role } : {}),
-    },
-  })
-  nextTick(() =>
-    urlInput.value?.scrollTo({
-      behavior: 'smooth',
-      left: 10000,
+  contentReady = communication.value.loadDataFromSourceInput(id, source)
+  // 先规范地址，避免旧文件加载结束时改写新页面的 URL 或工单身份。
+  if (route.query.forceReload || !route.query.source) {
+    router.replace({
+      path: route.path,
+      hash: route.hash,
+      query: { ...route.query, source, forceReload: undefined },
     })
-  )
+  }
+  nextTick(() => urlInput.value?.scrollTo({ behavior: 'smooth', left: 10000 }))
 }
 
-function handleFileChange(e: Event) {
-  const files = (e.target as HTMLInputElement).files
-
-  if (files && files.length > 0) {
-    const file = files[0]
-    if (communication.value !== null) {
-      csvUrl.value = ''
-      // 编辑工单时（带 issue + 源路径）用本地文件替换内容：保留 query(issue/role) 与
-      // hash(源路径)，否则会丢掉工单上下文，点完成就退化成下载/提示「未认领」。
-      // 只有独立查看任意 CSV 时才清掉上下文。
-      if (!isWorkFile.value) router.replace({ path: route.path, hash: '' })
-      communication.value?.loadDataFromSourceInput(file, null)
+async function handleFileChange(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  const editor = communication.value
+  if (!file || !editor || busy.value) return
+  if (issueNumber.value && isWorkFile.value) {
+    // 工单内只替换译文，不将来源切为独立本地文件。
+    if (
+      !workStatusLoaded.value ||
+      store.readOnly ||
+      editor.isLoading ||
+      !editor.data.length
+    )
+      return alert('当前工单尚未就绪或只读，无法导入译文。')
+    const version = statusVersion
+    importing.value = true
+    try {
+      const text = await file.text()
+      if (version === statusVersion) editor.applyCsvText(text)
+    } catch (e: any) {
+      alert('导入失败：' + (e?.message || e))
+    } finally {
+      importing.value = false
     }
+    return
   }
+  csvUrl.value = ''
+  router.replace({ path: route.path, hash: '' })
+  contentReady = editor.loadDataFromSourceInput(file, null)
 }
 
 function confirm() {
-  // assume this url is directly copied from address bar
-  // so this is an encoded url
-  loadDataFromEncodedUrl(csvUrl.value)
+  const id = csvUrl.value.trim()
+  if (!id) return
+  if (route.hash === '#' + id && route.query.source === DataSource.Remote) {
+    loadDataFromLocation()
+    return
+  }
+  // 手动换地址时不能带走原文件的 issue 和 role。
+  router.replace({
+    path: route.path,
+    hash: '#' + id,
+    query: { source: DataSource.Remote, forceReload: '1' },
+  })
 }
 
 async function to(source: DataSource | undefined, id: string) {
@@ -605,7 +629,17 @@ async function translateCommunication(
   if (!communication.value) {
     throw new Error('no data detected')
   }
-  const total = communication.value.data.length
+  if (!Number.isInteger(offset) || offset < 1) {
+    alert('请填写有效的每批行数')
+    return
+  }
+  const editor = communication.value
+  const originalRows = editor.data
+  const version = statusVersion
+  const isCurrent = () =>
+    version === statusVersion && editor.data === originalRows
+  const total = originalRows.length
+  let failed = false
   let index = 0
   const iter = Math.ceil(total / offset)
   // let counter = 0
@@ -640,28 +674,27 @@ async function translateCommunication(
     })
     while (index < total) {
       await semaphore.acquire()
+      if (!isCurrent()) return
 
       tasks.push(
         (async () => {
           try {
             const currentIndex = index
-            if (!communication.value)
-              throw new Error('unexpected empty communication')
-            const data = communication.value.getCurrentData(
-              currentIndex,
-              offset
-            )
+            const data = editor.getCurrentData(currentIndex, offset)
             const translatedStrings = await translateDataLines(data, {
               token,
               withTag,
             })
-            communication.value?.setCurrentTrans(
+            if (!isCurrent()) return
+            editor.setCurrentTrans(
               translatedStrings,
               currentIndex,
               currentIndex + offset < total ? offset : total - currentIndex
             )
             // counter += 1
           } catch (e: any) {
+            if (!isCurrent()) return
+            failed = true
             if (e.response) {
               alert(e.response.data)
             } else {
@@ -678,8 +711,9 @@ async function translateCommunication(
     }
 
     await Promise.all(tasks)
+    if (!isCurrent() || failed) return
     if (saveOnCompletion) {
-      communication.value.saveCsvToLocalstorage()
+      editor.saveCsvToLocalstorage()
     }
   } catch (e: any) {
     console.error(e)
@@ -776,6 +810,7 @@ const currentDialogueCount = computed(() => {
       ref="fileInput"
       type="file"
       class="file-selector"
+      :disabled="busy"
       @change="handleFileChange"
     />
   </div>
@@ -965,7 +1000,13 @@ const currentDialogueCount = computed(() => {
         @click="onSaveDraft"
       >
         <n-icon size="18"> <UpToTop /> </n-icon><br />
-        <n-button text type="default" :focusable="false" :loading="savingDraft">
+        <n-button
+          text
+          type="default"
+          :focusable="false"
+          :loading="savingDraft"
+          :disabled="busy"
+        >
           中途保存
         </n-button>
       </div>
@@ -978,7 +1019,13 @@ const currentDialogueCount = computed(() => {
           text
           type="default"
           :focusable="false"
-          :disabled="workStatus.blocked || workStatus.finished"
+          :loading="completing"
+          :disabled="
+            busy ||
+            !workStatusLoaded ||
+            workStatus.blocked ||
+            workStatus.finished
+          "
         >
           {{ completeLabel }}
         </n-button>
