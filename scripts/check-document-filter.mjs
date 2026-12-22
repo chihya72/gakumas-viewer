@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { crc32 } from 'node:zlib'
+import { zipTextFiles } from '../src/helper/download-zip.ts'
 import {
   docStatus,
   groupDocsByDate,
@@ -130,6 +132,37 @@ assert.equal(history.picked.value[0], newerRow)
 assert.equal(newerRow.trCsvTime, 'new')
 history.toggleAll(false)
 assert.equal(history.picked.value.length, 0)
+
+// Verify the ZIP directory and each referenced entry independently of the writer.
+const files = [
+  { name: '剧情_校对.csv', text: '\ufeff日文,中文\r\n空,天空\r\n' },
+  { name: '场景/2.txt', text: '台词\n🎵' },
+  { name: '场景_2.txt', text: '' },
+]
+const names = ['剧情_校对.csv', '场景_2.txt', '场景_2 (2).txt']
+const zip = Buffer.from(await zipTextFiles(files).arrayBuffer())
+const end = zip.length - 22
+assert.equal(zip.readUInt32LE(end), 0x06054b50)
+assert.equal(zip.readUInt16LE(end + 10), files.length)
+let offset = zip.readUInt32LE(end + 16)
+assert.equal(offset + zip.readUInt32LE(end + 12), end)
+files.forEach(({ text }, i) => {
+  assert.equal(zip.readUInt32LE(offset), 0x02014b50)
+  const local = zip.readUInt32LE(offset + 42)
+  assert.equal(zip.readUInt32LE(local), 0x04034b50)
+  assert.equal(zip.readUInt16LE(local + 6), 0x800)
+  assert.equal(zip.readUInt16LE(local + 8), 0)
+  const length = zip.readUInt16LE(offset + 28)
+  const start = local + 30 + length
+  const size = zip.readUInt32LE(offset + 20)
+  assert.equal(zip.toString('utf8', offset + 46, offset + 46 + length), names[i])
+  assert.equal(zip.toString('utf8', local + 30, start), names[i])
+  assert.deepEqual(zip.subarray(start, start + size), Buffer.from(text))
+  assert.equal(zip.readUInt32LE(local + 14), crc32(Buffer.from(text)))
+  assert.equal(zip.readUInt32LE(offset + 16), crc32(Buffer.from(text)))
+  offset += 46 + length
+})
+assert.equal(offset, end)
 console.log(
-  'Document checks passed: filtered page selection, track counts and asynchronous timestamps.'
+  'Document checks passed: filtered page selection, track counts, asynchronous timestamps and ZIP downloads.'
 )

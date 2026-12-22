@@ -393,9 +393,7 @@ export default defineComponent({
       })
     },
     getCurrentData(offset: number, limit: number): CsvDataLine[] {
-      return this.data.filter((item, index) => {
-        return index >= offset && index < offset + limit
-      })
+      return this.data.slice(offset, offset + limit)
     },
     setCurrentTrans(trans: string[], offset: number, limit: number) {
       if (trans.length !== limit) {

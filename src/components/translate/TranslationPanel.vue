@@ -36,6 +36,7 @@ import { DataSource } from '../../helper/enum-interfaces'
 import { initTranslatedStoryIndex, parseGithubBlobUrl } from '../../helper/path'
 import { extractInfoFromCsvText } from '../../helper/csv'
 import { translateDataLines } from '../../helper/translate'
+import { mapConcurrent } from '../../helper/concurrent'
 import {
   WORK_OWNER,
   WORK_REPO,
@@ -175,9 +176,11 @@ const baseRevision = ref(-1)
 // 用它当 file_id 会把记录写到不存在的工单上。
 const workTitle = ref('')
 let statusVersion = 0
+const translationProgress = ref('')
 let contentReady = Promise.resolve(false)
 async function loadWorkStatus() {
   const version = ++statusVersion
+  translationProgress.value = ''
   const wrapper = store.octokitWrapper
   const issueId = issueNumber.value
   trUser.value = ''
@@ -288,7 +291,8 @@ const savingDraft = ref(false)
 const completing = ref(false)
 const importing = ref(false)
 const busy = computed(
-  () => savingDraft.value || completing.value || importing.value
+  () =>
+    savingDraft.value || completing.value || importing.value || !!translationProgress.value
 )
 async function onSaveDraft() {
   if (busy.value || !workStatusLoaded.value || store.readOnly) return
@@ -566,62 +570,13 @@ function clickSwitch() {
 
 const showAutoTranslateModel = ref(false)
 
-// async function translateCommunication(token: string) {
-//   if (!token) {
-//     alert('no access token')
-//     return
-//   }
-//   if (!communication.value) {
-//     throw new Error('no data detected')
-//   }
-//   const total = communication.value.data.length
-//   // const offset = 15
-//   const offset = 25
-//   let index = 0
-//   const iter = Math.ceil(total / offset)
-//   let counter = 0
-//   try {
-//     while (index < total) {
-//       notification.info({
-//         title: t('translate.tab.preTranslate'),
-//         meta: `${t('translate.preTranslate.processing')}:  ${counter}/${iter}`,
-//         duration: 30000,
-//       })
-//       const data = communication.value.getCurrentData(index, offset)
-//       const translatedStrings = await translateDataLines(data, {
-//         token,
-//         withTag: true,
-//       })
-//       communication.value?.setCurrentTrans(
-//         translatedStrings,
-//         index,
-//         index + offset < total ? offset : total - index
-//       )
-//       index += offset
-//       counter += 1
-//     }
-//   } catch (e: any) {
-//     if (e.response) {
-//       alert(e.response.data)
-//     } else {
-//       alert(e)
-//     }
-//     console.error(e)
-//     return
-//   }
-//   notification.success({
-//     title: t('translate.tab.preTranslate'),
-//     meta: t('translate.preTranslate.finished'),
-//     duration: 2000,
-//   })
-// }
-
 async function translateCommunication(
   token: string,
   offset = 25,
   withTag = true,
   saveOnCompletion = true
 ) {
+  if (busy.value) return
   if (!token) {
     alert('no access token')
     return
@@ -639,92 +594,42 @@ async function translateCommunication(
   const isCurrent = () =>
     version === statusVersion && editor.data === originalRows
   const total = originalRows.length
-  let failed = false
-  let index = 0
-  const iter = Math.ceil(total / offset)
-  // let counter = 0
-
-  // 创建一个信号量来控制并发数
-  const semaphore = {
-    count: 0,
-    maxCount: 4,
-    acquire() {
-      return new Promise<void>((resolve) => {
-        const interval = setInterval(() => {
-          if (this.count < this.maxCount) {
-            this.count++
-            clearInterval(interval)
-            resolve()
-          }
-        }, 50)
-      })
-    },
-    release() {
-      this.count--
-    },
-  }
-
-  const tasks: Promise<void>[] = []
-
+  const count = Math.ceil(total / offset)
+  const starts = Array.from({ length: count }, (_, i) => i * offset)
+  const errors: string[] = []
+  let finished = 0
+  translationProgress.value = `0/${count}`
   try {
-    notification.info({
-      title: t('translate.tab.preTranslate'),
-      meta: `${t('translate.preTranslate.processing')}: ${iter} batch(es)`,
-      duration: 30000,
-    })
-    while (index < total) {
-      await semaphore.acquire()
+    // 四个请求同时执行，任一批完成就接下一批，按原始行号回填。
+    await mapConcurrent(starts, 4, async (start, index) => {
       if (!isCurrent()) return
-
-      tasks.push(
-        (async () => {
-          try {
-            const currentIndex = index
-            const data = editor.getCurrentData(currentIndex, offset)
-            const translatedStrings = await translateDataLines(data, {
-              token,
-              withTag,
-            })
-            if (!isCurrent()) return
-            editor.setCurrentTrans(
-              translatedStrings,
-              currentIndex,
-              currentIndex + offset < total ? offset : total - currentIndex
-            )
-            // counter += 1
-          } catch (e: any) {
-            if (!isCurrent()) return
-            failed = true
-            if (e.response) {
-              alert(e.response.data)
-            } else {
-              alert(e)
-            }
-            console.error(e)
-          } finally {
-            semaphore.release()
-          }
-        })()
-      )
-
-      index += offset
+      try {
+        const lines = editor.getCurrentData(start, offset)
+        const translated = await translateDataLines(lines, { token, withTag })
+        if (isCurrent()) editor.setCurrentTrans(translated, start, lines.length)
+      } catch (e: any) {
+        const reason = e?.response?.data?.message || e?.message || String(e)
+        errors.push(`第 ${index + 1} 批：${reason}`)
+      } finally {
+        if (isCurrent()) translationProgress.value = `${++finished}/${count}`
+      }
+    })
+    if (!isCurrent()) return
+    if (errors.length) {
+      alert(`有 ${errors.length} 批预翻译失败。${errors.slice(0, 5).join('\n')}`)
+      return
     }
-
-    await Promise.all(tasks)
-    if (!isCurrent() || failed) return
-    if (saveOnCompletion) {
-      editor.saveCsvToLocalstorage()
-    }
+    if (saveOnCompletion) editor.saveCsvToLocalstorage()
+    notification.success({
+      title: t('translate.tab.preTranslate'),
+      meta: t('translate.preTranslate.finished'),
+      duration: 2000,
+    })
   } catch (e: any) {
-    console.error(e)
-    return
+    if (isCurrent()) alert(`预翻译失败：${e?.message || e}`)
+  } finally {
+    if (version === statusVersion) translationProgress.value = ''
   }
-
-  notification.success({
-    title: t('translate.tab.preTranslate'),
-    meta: t('translate.preTranslate.finished'),
-    duration: 2000,
-  })
 }
 
 const currentDialogueCount = computed(() => {
@@ -980,12 +885,11 @@ const currentDialogueCount = computed(() => {
   <div v-if="!!communication?.data.length" class="toolbar">
     <!-- <n-button-group> -->
     <n-space>
-      <!-- <n-button @click="showAutoTranslateModel = true">openai</n-button> -->
-      <div class="clickable" @click="showAutoTranslateModel = true">
+      <div class="clickable" @click="!busy && (showAutoTranslateModel = true)">
         <n-icon size="18"> <OpenAIIcon /> </n-icon><br />
-        <n-button text type="default" :focusable="false">
-          {{ t('translate.tab.preTranslate') }}</n-button
-        >
+        <n-button text type="default" :focusable="false" :disabled="busy">
+          {{ t('translate.tab.preTranslate') }} {{ translationProgress }}
+        </n-button>
       </div>
       <div class="clickable" @click="showCsvFilenameSetter = true">
         <n-icon size="18"> <RenameIcon /> </n-icon><br />

@@ -41,8 +41,8 @@
           <n-button
             size="small"
             type="info"
-            :loading="batchBusy"
-            :disabled="!claims.tr.length || !!busy || loading"
+            :loading="batchTrack === 'tr'"
+            :disabled="!claims.tr.length || !!busy || batchBusy || loading"
             @click="batchClaim('tr')"
           >
             批量认领翻译({{ claims.tr.length }})
@@ -50,13 +50,16 @@
           <n-button
             size="small"
             type="info"
-            :loading="batchBusy"
-            :disabled="!claims.pr.length || !!busy || loading"
+            :loading="batchTrack === 'pr'"
+            :disabled="!claims.pr.length || !!busy || batchBusy || loading"
             @click="batchClaim('pr')"
           >
             批量认领校对({{ claims.pr.length }})
           </n-button>
         </template>
+        <span v-if="batchProgress" class="me" role="status">
+          {{ batchProgress }}
+        </span>
       </div>
 
       <n-alert v-if="error" type="error" :bordered="false">{{ error }}</n-alert>
@@ -268,15 +271,20 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onActivated, onMounted, watch } from 'vue'
+import { ref, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { NButton, NTag, NEmpty, NAlert, NCheckbox } from 'naive-ui'
 import { store } from '../../store'
 import PushHeader from '../translate/push/PushHeader.vue'
 import DocFilters from './DocFilters.vue'
-import { canClaim, useDocumentPage } from './useDocumentPage'
+import {
+  canClaim,
+  useDocumentPage,
+  useDocumentRefresh,
+} from './useDocumentPage'
 import FileSaver from 'file-saver'
 import { displayUser, loadUsers } from '../../helper/users'
+import { claimBatch } from '../../helper/work-batch'
 import { extractInfoFromCsvText, type CsvDataLine } from '../../helper/csv'
 import {
   WORK_OWNER,
@@ -302,7 +310,9 @@ import {
 const router = useRouter()
 const loading = ref(false)
 const busy = ref<number | null>(null)
-const batchBusy = ref(false)
+const batchTrack = ref<TrackKey | null>(null)
+const batchBusy = computed(() => batchTrack.value !== null)
+const batchProgress = ref('')
 const error = ref('')
 const onlyMine = ref(false)
 const docs = ref<DocTask[]>([])
@@ -310,7 +320,7 @@ const csvUploadInput = ref<HTMLInputElement | null>(null)
 const pendingUpload = ref<{ d: DocTask; role: TrackKey } | null>(null)
 const busyText = ref('')
 const activatedRefresh = () => {
-  if (!busy.value && !batchBusy.value) refresh()
+  if (!docs.value.length || (!busy.value && !batchBusy.value)) refresh()
 }
 const canSelect = (d: DocTask) => canClaim(d, 'tr') || canClaim(d, 'pr')
 const {
@@ -323,7 +333,10 @@ const {
   toggleAll,
   onPage,
 } = useDocumentPage(
-  (page) => fillDocStageCommitTimes(store.octokitWrapper, page),
+  (page) =>
+    active.value
+      ? fillDocStageCommitTimes(store.octokitWrapper, page)
+      : Promise.resolve([]),
   canSelect
 )
 const claims = computed(() => ({
@@ -334,33 +347,67 @@ const claims = computed(() => ({
 // 点击时固定本页目标，避免异步认领期间翻页或筛选改变本次操作。
 async function batchClaim(k: TrackKey) {
   const wrapper = store.octokitWrapper
+  const username = me.value
   const targets = claims.value[k]
   if (
     !wrapper ||
+    !username ||
     busy.value ||
     loading.value ||
     batchBusy.value ||
     !targets.length
   )
     return
-  batchBusy.value = true
-  let done = 0
+  const isCurrent = () =>
+    wrapper === store.octokitWrapper && username === me.value
+  batchTrack.value = k
+  batchProgress.value = `正在认领 ${targets.length} 个文件`
   try {
-    for (const d of targets) {
-      if (wrapper !== store.octokitWrapper) throw new Error('登录账号已变化')
-      if (await claimWorkTrack(wrapper, d, k, me.value)) done++
-      toggle(d.number, false)
+    const { done, skipped, failed, latest } = await claimBatch(
+      wrapper,
+      targets,
+      k,
+      username,
+      (message) => {
+        if (isCurrent()) batchProgress.value = message
+      },
+      isCurrent
+    )
+    if (!isCurrent()) return
+    const updated = new Map(latest?.map((d) => [d.number, d]))
+    docs.value = docs.value.map((d) => {
+      const current = updated.get(d.number)
+      if (!current) return d
+      return {
+        ...current,
+        sourceCommitTime: d.sourceCommitTime,
+        trCsvTime: current.tr.state === d.tr.state ? d.trCsvTime : undefined,
+        prCsvTime: current.pr.state === d.pr.state ? d.prCsvTime : undefined,
+      }
+    })
+    // 只保留本页尚可重试的失败项。正常成功无需重新拉取整个工单列表。
+    const retry = new Set(failed.map((f) => f.number))
+    selected.value = new Set([...selected.value].filter((n) => retry.has(n)))
+    if (skipped.length || failed.length) {
+      batchProgress.value = '正在核对最新认领状态'
+      await refresh()
+      if (!isCurrent()) return
+      for (const d of picked.value) if (!canClaim(d, k)) toggle(d.number, false)
     }
-    toggleAll(false)
-    await refresh()
-    const skipped = targets.length - done
-    const note = skipped ? `，${skipped} 个状态已变化，已跳过` : ''
-    alert(`批量认领${k === 'tr' ? '翻译' : '校对'}完成：${done} 个${note}`)
+    const notes = [`批量认领${k === 'tr' ? '翻译' : '校对'}成功 ${done.length} 个`]
+    if (skipped.length) notes.push(`${skipped.length} 个状态已变化，已跳过`)
+    if (failed.length) {
+      notes.push(`${failed.length} 个失败，仍可认领的文件可重新提交`)
+      notes.push(...failed.slice(0, 10).map((f) => `#${f.number} ${f.reason}`))
+    }
+    alert(notes.join('\n'))
   } catch (e: any) {
-    alert(`批量认领中断：${e?.message || e}（已完成 ${done} 个）`)
+    if (!isCurrent()) return
+    alert(`批量认领中断，请核对最新状态后重试：${e?.message || e}`)
     await refresh()
   } finally {
-    batchBusy.value = false
+    batchTrack.value = null
+    batchProgress.value = ''
   }
 }
 
@@ -623,17 +670,17 @@ async function claim(d: DocTask, k: TrackKey) {
   }
 }
 
-watch(
-  () => store.octokitWrapper?.userMeta?.username,
-  (u) => {
+const active = useDocumentRefresh(
+  () => store.octokitWrapper,
+  () => {
     docs.value = []
     toggleAll(false)
+    batchProgress.value = ''
+    pendingUpload.value = null
     loading.value = false
-    if (u) refresh()
-  }
+  },
+  activatedRefresh
 )
-onMounted(refresh)
-onActivated(activatedRefresh)
 </script>
 
 <script lang="ts">

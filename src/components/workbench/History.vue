@@ -6,9 +6,16 @@
     </div>
     <template v-else>
       <div class="toolbar">
-        <n-button size="small" :loading="loading" @click="refresh"
+        <n-button
+          size="small"
+          :loading="loading"
+          :disabled="!!batching"
+          @click="refresh"
           >刷新</n-button
         >
+        <span v-if="batchProgress" class="sel-count" role="status">
+          {{ batchProgress }}
+        </span>
       </div>
       <n-alert v-if="error" type="error" :bordered="false">{{ error }}</n-alert>
       <doc-filters v-slot="{ rows: filteredRows }" :docs="rows" @page="onPage">
@@ -16,6 +23,7 @@
           <n-checkbox
             :checked="allSelected"
             :indeterminate="someSelected"
+            :disabled="!!batching || loading"
             @update:checked="toggleAll"
           >
             全选本页
@@ -23,16 +31,16 @@
           <span class="sel-count">已选 {{ picked.length }}</span>
           <n-button
             size="small"
-            :disabled="!picked.length"
-            :loading="batching"
+            :disabled="!picked.length || !!batching || loading"
+            :loading="batching === 'csv'"
             @click="batchDownload('csv')"
           >
             批量下载CSV
           </n-button>
           <n-button
             size="small"
-            :disabled="!picked.length"
-            :loading="batching"
+            :disabled="!picked.length || !!batching || loading"
+            :loading="batching === 'txt'"
             @click="batchDownload('txt')"
           >
             批量下载TXT
@@ -41,15 +49,20 @@
             v-if="picked.length"
             size="small"
             quaternary
+            :disabled="!!batching"
             @click="toggleAll(false)"
           >
             清空
           </n-button>
+          <span v-if="picked.length > 1" class="sel-count">
+            多个文件打包为一个 ZIP
+          </span>
         </div>
         <div v-for="d in filteredRows" :key="d.number" class="row">
           <n-checkbox
             class="rowcheck"
             :checked="selected.has(d.number)"
+            :disabled="!!batching || loading"
             @update:checked="(v: boolean) => toggle(d.number, v)"
           />
           <span class="source-time">{{
@@ -68,8 +81,8 @@
               · {{ formatGmt8(d.prCsvTime) }}</template
             ></span
           >
-          <n-button size="tiny" @click="downloadCsv(d)">下载CSV</n-button>
-          <n-button size="tiny" @click="downloadChineseTxt(d)"
+          <n-button size="tiny" @click="downloadOne(d, 'csv')">下载CSV</n-button>
+          <n-button size="tiny" @click="downloadOne(d, 'txt')"
             >下载TXT</n-button
           >
           <n-button size="tiny" @click="openEditor(d, 'tr')">重新翻译</n-button>
@@ -89,15 +102,17 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onActivated, onMounted, watch } from 'vue'
+import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { NButton, NCheckbox, NEmpty, NAlert } from 'naive-ui'
 import FileSaver from 'file-saver'
 import PushHeader from '../translate/push/PushHeader.vue'
 import DocFilters from './DocFilters.vue'
-import { useDocumentPage } from './useDocumentPage'
+import { useDocumentPage, useDocumentRefresh } from './useDocumentPage'
 import { store } from '../../store'
 import { extractInfoFromCsvText } from '../../helper/csv'
+import { mapConcurrent } from '../../helper/concurrent'
+import { zipTextFiles, type TextDownload } from '../../helper/download-zip'
 import { displayUser, loadUsers } from '../../helper/users'
 import {
   WORK_OWNER,
@@ -120,8 +135,9 @@ const router = useRouter()
 const loading = ref(false)
 const error = ref('')
 const rows = ref<DocTask[]>([])
-const batching = ref(false)
-let lastRefreshAt = 0
+type DownloadKind = 'csv' | 'txt'
+const batching = ref<DownloadKind | null>(null)
+const batchProgress = ref('')
 const {
   selected,
   picked,
@@ -131,7 +147,9 @@ const {
   toggleAll,
   onPage,
 } = useDocumentPage((page) =>
-  fillDocStageCommitTimes(store.octokitWrapper, page)
+  active.value
+    ? fillDocStageCommitTimes(store.octokitWrapper, page)
+    : Promise.resolve([])
 )
 
 // 重新修改：打开已完成阶段文件；再次完成会把对应作者更新为当前用户。
@@ -163,7 +181,6 @@ async function refresh() {
     const grouped = await fillDocSourceCommitTimes(wrapper, loaded)
     if (wrapper !== store.octokitWrapper) return
     rows.value = grouped
-    lastRefreshAt = Date.now()
   } catch (e: any) {
     if (wrapper === store.octokitWrapper)
       error.value = `加载失败：${e?.message || e}`
@@ -172,97 +189,112 @@ async function refresh() {
   }
 }
 
-// 取校对 CSV 成品的 blob（API 直读而非 raw：raw 无视查询串，刚完成的文件会下到上一版）
-async function csvBlob(d: DocTask): Promise<{ blob: Blob; name: string } | null> {
-  const text = await readWorkFile(store.octokitWrapper, d.proofreadPath)
-  if (text === null) return null
-  return {
-    blob: new Blob([text], { type: 'text/csv;charset=utf-8' }),
-    name: `${d.title}_校对.csv`,
+// CSV 直接读工作仓库 API，避免 raw 缓存旧稿。同批 TXT 共用一次人名字典请求。
+async function downloadFile(
+  wrapper: NonNullable<typeof store.octokitWrapper>,
+  d: DocTask,
+  dictRequest?: ReturnType<typeof fetchNameDict>
+): Promise<TextDownload> {
+  const csv = readWorkFile(wrapper, d.proofreadPath)
+  if (!dictRequest) {
+    const text = await csv
+    if (text === null) throw new Error('无法读取校对 CSV')
+    return { name: `${d.title}_校对.csv`, text }
   }
-}
-
-// 由原文 TXT + 校对 CSV + 人名字典合成纯中文 TXT 的 blob
-async function txtBlob(d: DocTask): Promise<{ blob: Blob; name: string } | null> {
   const [rawTxt, csvText, dict] = await Promise.all([
     fetchRawTxt(d.title),
-    readWorkFile(store.octokitWrapper, d.proofreadPath),
-    fetchNameDict(),
+    csv,
+    dictRequest,
   ])
-  if (rawTxt === null || csvText === null) return null
+  if (rawTxt === null || csvText === null)
+    throw new Error('无法读取原始 TXT 或校对 CSV')
   const { data } = extractInfoFromCsvText(csvText)
-  return {
-    blob: new Blob([buildChineseTxt(rawTxt, data, dict)], {
-      type: 'text/plain;charset=utf-8',
-    }),
-    name: `${d.title}.txt`,
-  }
+  return { name: `${d.title}.txt`, text: buildChineseTxt(rawTxt, data, dict) }
 }
 
-async function downloadCsv(d: DocTask) {
-  const b = await csvBlob(d)
-  if (!b) return void alert('校对CSV下载失败：文件不存在或无权限')
-  FileSaver.saveAs(b.blob, b.name)
+function saveDownload(file: TextDownload, kind: DownloadKind) {
+  const type = kind === 'csv' ? 'text/csv' : 'text/plain'
+  FileSaver.saveAs(
+    new Blob([file.text], { type: type + ';charset=utf-8' }),
+    file.name
+  )
 }
 
-async function downloadChineseTxt(d: DocTask) {
+async function downloadOne(d: DocTask, kind: DownloadKind) {
+  const wrapper = store.octokitWrapper
+  if (!wrapper) return
   try {
-    const b = await txtBlob(d)
-    if (!b) return void alert('纯中文TXT生成失败：原始TXT或校对CSV不存在')
-    FileSaver.saveAs(b.blob, b.name)
-  } catch (e: any) {
-    alert(`纯中文TXT生成失败：${e?.message || e}`)
-  }
-}
-
-// 批量下载勾选文件的校对 CSV 或纯中文 TXT。逐个 saveAs（不引入打包依赖），
-// 每次间隔一点避免浏览器丢掉连续下载；失败的汇总提示，不中断其余。
-async function batchDownload(kind: 'csv' | 'txt') {
-  const targets = picked.value
-  if (!targets.length || batching.value) return
-  batching.value = true
-  const fails: string[] = []
-  try {
-    for (const d of targets) {
-      try {
-        const b = kind === 'csv' ? await csvBlob(d) : await txtBlob(d)
-        if (!b) {
-          fails.push(d.title)
-          continue
-        }
-        FileSaver.saveAs(b.blob, b.name)
-        await new Promise((r) => setTimeout(r, 150))
-      } catch {
-        fails.push(d.title)
-      }
-    }
-  } finally {
-    batching.value = false
-  }
-  if (fails.length)
-    alert(
-      `${targets.length - fails.length}/${targets.length} 已下载。失败 ${
-        fails.length
-      } 个：\n${fails.slice(0, 10).join('\n')}${fails.length > 10 ? '\n…' : ''}`
+    const file = await downloadFile(
+      wrapper,
+      d,
+      kind === 'txt' ? fetchNameDict() : undefined
     )
+    if (wrapper === store.octokitWrapper) saveDownload(file, kind)
+  } catch (e: any) {
+    if (wrapper === store.octokitWrapper) alert(`下载失败：${e?.message || e}`)
+  }
 }
 
-watch(
-  () => store.octokitWrapper?.userMeta?.username,
-  (u) => {
+// 并发准备、按页面顺序打包，只触发一次浏览器下载，避免多文件下载被拦截。
+async function batchDownload(kind: DownloadKind) {
+  const wrapper = store.octokitWrapper
+  const account = wrapper?.userMeta?.username
+  const targets = picked.value
+  if (!wrapper || !account || !targets.length || batching.value || loading.value)
+    return
+  const isCurrent = () =>
+    wrapper === store.octokitWrapper && wrapper.userMeta?.username === account
+  batching.value = kind
+  batchProgress.value = `正在准备 0 / ${targets.length}`
+  try {
+    const dict = kind === 'txt' ? fetchNameDict() : undefined
+    const fails = new Map<number, string>()
+    let count = 0
+    const results = await mapConcurrent(targets, 5, async (d) => {
+      if (!isCurrent()) return null
+      try {
+        return await downloadFile(wrapper, d, dict)
+      } catch (e: any) {
+        fails.set(d.number, `${d.title}：${e?.message || e}`)
+        return null
+      } finally {
+        if (isCurrent())
+          batchProgress.value = `正在准备 ${++count} / ${targets.length}`
+      }
+    })
+    if (!isCurrent()) return
+    const files = results.filter((f): f is TextDownload => f !== null)
+    if (targets.length === 1 && files.length) saveDownload(files[0], kind)
+    else if (files.length)
+      FileSaver.saveAs(
+        zipTextFiles(files),
+        `已完成_${kind.toUpperCase()}_${files.length}篇.zip`
+      )
+    if (fails.size) {
+      selected.value = new Set([...selected.value].filter((n) => fails.has(n)))
+      alert(
+        `成功准备 ${files.length} 个，失败 ${fails.size} 个。可重新下载失败项。\n` +
+          [...fails.values()].slice(0, 10).join('\n')
+      )
+    }
+  } catch (e: any) {
+    if (isCurrent()) alert(`批量下载失败：${e?.message || e}`)
+  } finally {
+    batching.value = null
+    batchProgress.value = ''
+  }
+}
+
+const active = useDocumentRefresh(
+  () => store.octokitWrapper,
+  () => {
     rows.value = []
     toggleAll(false)
+    batchProgress.value = ''
     loading.value = false
-    if (u) refresh()
-  }
+  },
+  refresh
 )
-onMounted(() => {
-  if (store.octokitWrapper?.userMeta) refresh()
-})
-onActivated(() => {
-  if (store.octokitWrapper?.userMeta && Date.now() - lastRefreshAt > 30_000)
-    refresh()
-})
 </script>
 
 <script lang="ts">
@@ -283,6 +315,9 @@ export default {
   color: #64748b;
 }
 .toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   margin: 10px 0;
 }
 .row {

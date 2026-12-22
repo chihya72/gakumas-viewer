@@ -1,8 +1,41 @@
-import { computed, ref, shallowRef } from 'vue'
+import {
+  computed,
+  onActivated,
+  onDeactivated,
+  onMounted,
+  ref,
+  shallowRef,
+  watch,
+} from 'vue'
 import type { DocTask, TrackKey } from '../../helper/workflow'
 
 export function canClaim(d: DocTask, key: TrackKey) {
   return d[key].state === '待认领' && !d[key].user
+}
+
+// The router keeps these views alive. Reload on return to pick up changes from
+// other views, but don't refresh every hidden list when the account changes.
+export function useDocumentRefresh(
+  getAccount: () => { userMeta?: { username: string } | null } | null,
+  reset: () => void,
+  refresh: () => void
+) {
+  const active = ref(false)
+  function activate() {
+    if (active.value) return
+    active.value = true
+    if (getAccount()?.userMeta) refresh()
+  }
+  onMounted(activate)
+  onActivated(activate)
+  onDeactivated(() => {
+    active.value = false
+  })
+  watch([getAccount, () => getAccount()?.userMeta?.username], () => {
+    reset()
+    if (active.value && getAccount()?.userMeta) refresh()
+  })
+  return active
 }
 
 // Both batch actions and their counts use the same visible, selectable rows.

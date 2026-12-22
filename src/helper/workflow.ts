@@ -11,12 +11,17 @@ import { parseGithubBlobUrl } from './path'
 import { extractInfoFromCsvText, setCsvTranslator } from './csv'
 import { storyKind } from './document-filter'
 import { readBranchHead, type WorkFile, type BranchHead } from './work-git'
+import { mapConcurrent } from './concurrent'
 
 export const WORK_OWNER = import.meta.env.VITE_WORK_OWNER || 'chihya72'
 export const WORK_REPO =
   import.meta.env.VITE_WORK_REPO || 'gakumas-translation-work'
 export const WORK_BRANCH = import.meta.env.VITE_WORK_BRANCH || 'main'
-const workTarget = { owner: WORK_OWNER, repo: WORK_REPO, branch: WORK_BRANCH }
+export const workTarget = {
+  owner: WORK_OWNER,
+  repo: WORK_REPO,
+  branch: WORK_BRANCH,
+}
 
 export const STATES = ['待认领', '进行中', '完成'] as const
 export type TrackState = (typeof STATES)[number]
@@ -122,6 +127,7 @@ async function firstFileCommitTimeInRepo(
   branch = 'main'
 ): Promise<string> {
   try {
+    let oldest = ''
     for (let page = 1; ; page++) {
       const { data } = await wrapper.request(
         'GET /repos/{owner}/{repo}/commits',
@@ -135,9 +141,9 @@ async function firstFileCommitTimeInRepo(
           headers: { 'X-GitHub-Api-Version': '2022-11-28' },
         }
       )
-      if (!data?.length) return ''
-      if (data.length < 100)
-        return data[data.length - 1]?.commit?.committer?.date || ''
+      if (!data?.length) return oldest
+      oldest = data[data.length - 1]?.commit?.committer?.date || ''
+      if (data.length < 100) return oldest
     }
   } catch {
     return ''
@@ -197,7 +203,7 @@ let sourceTimesRequest: Promise<void> | undefined
 
 // 多个列表同时打开时共同等待清单，避免第二个页面为每一行重新查询。
 export function loadSourceTimes(): Promise<void> {
-  return sourceTimesRequest ??= fetch(workRawUrl(SOURCE_TIMES_PATH))
+  return (sourceTimesRequest ??= fetch(workRawUrl(SOURCE_TIMES_PATH))
     .then(async (res) => {
       if (!res.ok) {
         sourceTimesRequest = undefined
@@ -207,7 +213,9 @@ export function loadSourceTimes(): Promise<void> {
         ([title, iso]) => putCachedTime(`src:${title}`, String(iso || ''))
       )
     })
-    .catch(() => { sourceTimesRequest = undefined })
+    .catch(() => {
+      sourceTimesRequest = undefined
+    }))
 }
 
 // 管理页手动触发：把当前所有文件的入库时间写成清单，和远端已有内容合并
@@ -215,27 +223,29 @@ export async function saveSourceTimes(
   wrapper: any,
   docs: DocTask[]
 ): Promise<number> {
-  const filled = await fillDocSourceCommitTimes(wrapper, docs)
-  // 合并前必须读到最新清单：走 raw 会读到过期副本，写回时丢掉别人刚加的条目
-  let existing: Record<string, string> = {}
-  try {
-    const text = await readWorkFile(wrapper, SOURCE_TIMES_PATH)
-    if (text) existing = JSON.parse(text)
-  } catch {
-    // 首次生成
-  }
+  // 只把 404 视为首次生成，读取失败时不能用残缺数据覆盖整份清单。
+  const [filled, current] = await Promise.all([
+    fillDocSourceCommitTimes(wrapper, docs),
+    readOptionalFile(wrapper, WORK_BRANCH, SOURCE_TIMES_PATH),
+  ])
+  const existing = current ? JSON.parse(base64ToUtf8(current.content)) : {}
   const next = { ...existing }
   for (const d of filled)
     if (d.sourceCommitTime) next[d.title] = d.sourceCommitTime
   const sorted = Object.fromEntries(
     Object.entries(next).sort(([a], [b]) => a.localeCompare(b))
   )
-  await pushContentToWorkPath(
-    wrapper,
-    SOURCE_TIMES_PATH,
-    utf8ToBase64(`${JSON.stringify(sorted, null, 2)}\n`),
-    '更新入库时间清单'
-  )
+  const content = utf8ToBase64(`${JSON.stringify(sorted, null, 2)}\n`)
+  if (current?.content.replace(/\s/g, '') !== content) {
+    await wrapper.request('PUT /repos/{owner}/{repo}/contents/{path}', {
+      ...workTarget,
+      path: SOURCE_TIMES_PATH,
+      content,
+      sha: current?.sha,
+      message: '更新入库时间清单',
+      headers: wrapper.headers,
+    })
+  }
   return Object.keys(sorted).length
 }
 
@@ -244,13 +254,11 @@ export async function fillDocSourceCommitTimes(
   docs: DocTask[]
 ): Promise<DocTask[]> {
   await loadSourceTimes()
-  const times = await Promise.all(
-    docs.map(async (d) => ({
-      number: d.number,
-      sourceCommitTime:
-        d.sourceCommitTime || (await docSourceCommitTime(wrapper, d)),
-    }))
-  )
+  const times = await mapConcurrent(docs, 8, async (d) => ({
+    number: d.number,
+    sourceCommitTime:
+      d.sourceCommitTime || (await docSourceCommitTime(wrapper, d)),
+  }))
   const byNumber = new Map(times.map((t) => [t.number, t.sourceCommitTime]))
   return docs
     .map((d) => ({ ...d, sourceCommitTime: byNumber.get(d.number) || '' }))
@@ -295,33 +303,31 @@ export async function fillDocStageCommitTimes(
   wrapper: any,
   docs: DocTask[]
 ): Promise<DocTask[]> {
-  const times = await Promise.all(
-    docs.map(async (d) => {
-      const done = d.tr.state === '完成' || d.pr.state === '完成'
-      const [recordText, trFile, prFile] = await Promise.all([
-        done ? readWorkFile(wrapper, `records/${d.title}.json`) : null,
-        d.tr.state === '完成' ? fileCommitTime(wrapper, d.translatedPath) : '',
-        d.pr.state === '完成' ? fileCommitTime(wrapper, d.proofreadPath) : '',
-      ])
-      let record: any = null
-      try {
-        record = recordText ? JSON.parse(recordText) : null
-      } catch {
-        record = null
-      }
-      return {
-        number: d.number,
-        trCsvTime:
-          d.tr.state === '完成'
-            ? earlier(trFile, record?.translation?.timestamp || '')
-            : '',
-        prCsvTime:
-          d.pr.state === '完成'
-            ? earlier(prFile, record?.proofread?.timestamp || '')
-            : '',
-      }
-    })
-  )
+  const times = await mapConcurrent(docs, 5, async (d) => {
+    const done = d.tr.state === '完成' || d.pr.state === '完成'
+    const [recordText, trFile, prFile] = await Promise.all([
+      done ? readWorkFile(wrapper, `records/${d.title}.json`) : null,
+      d.tr.state === '完成' ? fileCommitTime(wrapper, d.translatedPath) : '',
+      d.pr.state === '完成' ? fileCommitTime(wrapper, d.proofreadPath) : '',
+    ])
+    let record: any = null
+    try {
+      record = recordText ? JSON.parse(recordText) : null
+    } catch {
+      record = null
+    }
+    return {
+      number: d.number,
+      trCsvTime:
+        d.tr.state === '完成'
+          ? earlier(trFile, record?.translation?.timestamp || '')
+          : '',
+      prCsvTime:
+        d.pr.state === '完成'
+          ? earlier(prFile, record?.proofread?.timestamp || '')
+          : '',
+    }
+  })
   const byNumber = new Map(times.map((t) => [t.number, t]))
   return docs.map((d) => ({ ...d, ...byNumber.get(d.number) }))
 }
@@ -346,7 +352,10 @@ export async function aiCompleteTranslation(
     )
   }
   const current = docFromIssue(issue)
-  if (current.aiPath !== doc.aiPath || current.translatedPath !== doc.translatedPath)
+  if (
+    current.aiPath !== doc.aiPath ||
+    current.translatedPath !== doc.translatedPath
+  )
     throw new Error('工单文件路径已变更，请刷新工作台后重试')
   const [src, record, operator] = await Promise.all([
     wrapper.getContent(WORK_OWNER, WORK_REPO, head.sha, doc.aiPath),
@@ -354,21 +363,31 @@ export async function aiCompleteTranslation(
     resolveOperator(wrapper, me, head.sha),
   ])
   const done = { user: me, state: '完成' } as const
-  if (record.direct_machine_proofread && record.translation?.state === '完成' &&
-      sameWorkUser(record.translation.operator_github, me)) {
+  if (
+    record.direct_machine_proofread &&
+    record.translation?.state === '完成' &&
+    sameWorkUser(record.translation.operator_github, me)
+  ) {
     // 上次成品和记录已写入，单独重试未同步的工单。
     return applyTrack(wrapper, doc.number, 'tr', done)
   }
   if (record.translation?.state && record.translation.state !== '待认领')
     throw new Error('翻译工序已变更，请刷新工作台后重试')
   applyRecordTrack(record, {
-    role: 'tr', state: '完成', artifactPath: doc.translatedPath,
-    directMachine: true, operatorGithub: me, ...operator,
+    role: 'tr',
+    state: '完成',
+    artifactPath: doc.translatedPath,
+    directMachine: true,
+    operatorGithub: me,
+    ...operator,
   })
   await commitWorkFiles(
     wrapper,
     [
-      { path: doc.translatedPath, content: stampTranslator(src.content, displayName) },
+      {
+        path: doc.translatedPath,
+        content: stampTranslator(src.content, displayName),
+      },
       {
         path: `records/${issue.title}.json`,
         content: utf8ToBase64(JSON.stringify(record, null, 2) + '\n'),
@@ -380,7 +399,9 @@ export async function aiCompleteTranslation(
   try {
     await applyTrack(wrapper, doc.number, 'tr', done)
   } catch (e: any) {
-    throw new Error('机翻稿与记录已保存，工单状态同步失败，可重试：' + (e?.message || e))
+    throw new Error(
+      '机翻稿与记录已保存，工单状态同步失败，可重试：' + (e?.message || e)
+    )
   }
 }
 
@@ -582,7 +603,15 @@ export async function commitWorkFiles(
   message: string,
   head: BranchHead
 ): Promise<string> {
-  return wrapper.commitFiles(WORK_OWNER, WORK_REPO, WORK_BRANCH, message, files, 3, head)
+  return wrapper.commitFiles(
+    WORK_OWNER,
+    WORK_REPO,
+    WORK_BRANCH,
+    message,
+    files,
+    3,
+    head
+  )
 }
 
 export async function pushContentToWorkPath(
@@ -665,7 +694,7 @@ function htmlTagsAreBalanced(tags: string[]): boolean {
   )
 }
 
-function utf8ToBase64(text: string): string {
+export function utf8ToBase64(text: string): string {
   const bytes = new TextEncoder().encode(text)
   let binary = ''
   bytes.forEach((byte) => (binary += String.fromCharCode(byte)))
@@ -680,11 +709,7 @@ function base64ToUtf8(value: string): string {
 }
 
 // GitHub login → 个人 ID / QQ 号。读的是仓库里的 users.json，不依赖前端已加载的映射
-export async function resolveOperator(
-  wrapper: any,
-  operatorGithub: string,
-  ref = WORK_BRANCH
-): Promise<{ operatorQq: string; operatorId: string }> {
+async function loadOperatorDirectory(wrapper: any, ref: string) {
   try {
     const userFile = await wrapper.getContent(
       WORK_OWNER,
@@ -692,20 +717,30 @@ export async function resolveOperator(
       ref,
       'users.json'
     )
-    const all = JSON.parse(base64ToUtf8(userFile.content))
-    const matched = Object.entries(all || {}).find(
-      ([key, user]: [string, any]) =>
-        String(user?.github === undefined ? key : user.github)
-          .trim()
-          .toLocaleLowerCase() === operatorGithub.toLocaleLowerCase()
-    )
-    return {
-      operatorId: matched?.[0] || operatorGithub,
-      operatorQq: String((matched?.[1] as any)?.qq || '').trim(),
-    }
+    return JSON.parse(base64ToUtf8(userFile.content))
   } catch {
-    // 身份映射不可用时仍保留 GitHub 操作者
-    return { operatorId: operatorGithub, operatorQq: '' }
+    return {}
+  }
+}
+
+export async function resolveOperator(
+  wrapper: any,
+  operatorGithub: string,
+  ref = WORK_BRANCH,
+  directory = loadOperatorDirectory(wrapper, ref)
+): Promise<{ operatorQq: string; operatorId: string }> {
+  const login = operatorGithub.trim().toLocaleLowerCase()
+  const matched = Object.entries((await directory) || {}).find(
+    ([key, user]: [string, any]) =>
+      !!login &&
+      (String(user?.github === undefined ? key : user.github)
+        .trim()
+        .toLocaleLowerCase() === login ||
+        (!!user?.qq && `qq-${user.qq}` === login))
+  )
+  return {
+    operatorId: matched?.[0] || operatorGithub,
+    operatorQq: String((matched?.[1] as any)?.qq || '').trim(),
   }
 }
 
@@ -720,27 +755,47 @@ export const EMPTY_RECORD = (fileId: string) => ({
   artifacts: {} as Record<string, any>,
 })
 
-async function readRecord(
+export async function readOptionalFile(
+  wrapper: any,
+  ref: string,
+  path: string
+) {
+  try {
+    return await wrapper.getContent(
+      WORK_OWNER,
+      WORK_REPO,
+      ref,
+      path,
+      ref === WORK_BRANCH
+    )
+  } catch (error: any) {
+    if ((error?.status ?? error?.response?.status) !== 404) throw error
+    return null
+  }
+}
+
+export async function readRecord(
   wrapper: any,
   fileId: string,
   ref: string
 ): Promise<{ record: any; sha?: string }> {
-  try {
-    const current = await wrapper.getContent(
-      WORK_OWNER,
-      WORK_REPO,
-      ref,
-      `records/${fileId}.json`,
-      ref === WORK_BRANCH
-    )
-    return { record: JSON.parse(base64ToUtf8(current.content)), sha: current.sha }
-  } catch (error: any) {
-    if (error?.response?.status !== 404) throw error
-    return { record: EMPTY_RECORD(fileId) }
+  const current = await readOptionalFile(wrapper, ref, `records/${fileId}.json`)
+  if (!current) return { record: EMPTY_RECORD(fileId) }
+  return { record: JSON.parse(base64ToUtf8(current.content)), sha: current.sha }
+}
+
+export function recordFile(title: string, record: any): WorkFile {
+  return {
+    path: `records/${title}.json`,
+    content: utf8ToBase64(JSON.stringify(record, null, 2) + '\n'),
   }
 }
 
-export async function fetchRecordForWrite(wrapper: any, fileId: string, ref = WORK_BRANCH) {
+export async function fetchRecordForWrite(
+  wrapper: any,
+  fileId: string,
+  ref = WORK_BRANCH
+) {
   return (await readRecord(wrapper, fileId, ref)).record
 }
 
@@ -762,7 +817,9 @@ export function applyRecordTrack(
 ): boolean {
   const { role, state, artifactPath, directMachine } = opts
   const directProofread =
-    role === 'pr' && state === '完成' && record.direct_machine_proofread === true
+    role === 'pr' &&
+    state === '完成' &&
+    record.direct_machine_proofread === true
   const now = new Date().toISOString().replace(/\.\d+Z$/, 'Z')
   const key = role === 'tr' ? 'translation' : 'proofread'
   const artifactKey = role === 'tr' ? 'translation_csv' : 'proofread_csv'
@@ -818,7 +875,11 @@ export function applyRecordTrack(
 
 // 写回时只接受读取到的记录版本。若另一人抢先写入，让调用方刷新并重新合并。
 async function putRecord(
-  wrapper: any, title: string, record: any, sha: string | undefined, message: string
+  wrapper: any,
+  title: string,
+  record: any,
+  sha: string | undefined,
+  message: string
 ) {
   await wrapper.request('PUT /repos/{owner}/{repo}/contents/{path}', {
     ...workTarget,
@@ -841,7 +902,12 @@ export async function syncRecordTracks(
   pr: Track
 ): Promise<boolean> {
   const { record, sha } = await readRecord(wrapper, fileId, WORK_BRANCH)
-  if (!sha) return false
+  if (!sha || !projectRecordTracks(record, tr, pr)) return false
+  await putRecord(wrapper, fileId, record, sha, `同步工序状态 ${fileId}`)
+  return true
+}
+
+export function projectRecordTracks(record: any, tr: Track, pr: Track) {
   const now = new Date().toISOString().replace(/\.\d+Z$/, 'Z')
   let changed = false
   for (const [key, track] of [
@@ -868,7 +934,6 @@ export async function syncRecordTracks(
   }
   if (!changed) return false
   record.github = { ...(record.github || {}), updated_at: now }
-  await putRecord(wrapper, fileId, record, sha, `同步工序状态 ${fileId}`)
   return true
 }
 
@@ -985,38 +1050,75 @@ export function draftInfoOf(
   }
 }
 
+export interface StageOptions {
+  fileId: string
+  role: TrackKey
+  sourcePath: string
+  contentB64: string
+  operatorGithub: string
+  translatorDisplay: string
+  baseRevision: number
+}
+
 // 阶段完成事务：正式稿、备份、记录、校对 TXT 一次提交完成。
 // baseRevision 是打开编辑器时看到的版本；提交前比对，旧稿不能覆盖新稿。
 // 传 -1 表示放弃校验（无法确定基准版本的入口，如批量上传）。
 export async function completeStage(
   wrapper: any,
-  opts: {
-    fileId: string
-    role: TrackKey
-    sourcePath: string
-    contentB64: string
-    operatorGithub: string
-    translatorDisplay: string
-    baseRevision: number
-  }
+  opts: StageOptions
 ): Promise<{ directProofread: boolean; commitSha: string }> {
+  const head = await readBranchHead(wrapper, workTarget)
+  const { directProofread, files, record } = await stagePreparer(
+    wrapper,
+    head
+  )(opts)
+  files.push(recordFile(opts.fileId, record))
+  const commitSha = await commitWorkFiles(
+    wrapper,
+    files,
+    `${TRACK_LABEL[opts.role]}完成 ${opts.fileId}`,
+    head
+  )
+  return { directProofread, commitSha }
+}
+
+// 单篇和批量共享同一套版本、备份、草稿清理和 TXT 生成逻辑。
+// 整批只加载一次人员表与人名字典，记录最后写入，方便管理员继续调整工序。
+export function stagePreparer(wrapper: any, head: BranchHead) {
+  let directory: ReturnType<typeof loadOperatorDirectory> | undefined
+  let names: ReturnType<typeof fetchNameDict> | undefined
+  return async (opts: StageOptions, loaded?: { record: any; old: any }) => {
+    const { fileId, sourcePath, role, operatorGithub } = opts
+    const outputPath = completionPath(sourcePath, fileId, role)
+    const [record, old, operator, txt] = await Promise.all([
+      loaded ? loaded.record : fetchRecordForWrite(wrapper, fileId, head.sha),
+      loaded ? loaded.old : readOptionalFile(wrapper, head.sha, outputPath),
+      resolveOperator(
+        wrapper,
+        operatorGithub,
+        head.sha,
+        (directory ??= loadOperatorDirectory(wrapper, head.sha))
+      ),
+      role === 'pr'
+        ? Promise.all([fetchRawTxt(fileId), (names ??= fetchNameDict())])
+        : null,
+    ])
+    return prepareStageFiles(opts, outputPath, record, old, operator, txt)
+  }
+}
+
+function prepareStageFiles(
+  opts: StageOptions,
+  outputPath: string,
+  record: any,
+  old: { content: string; sha?: string } | null,
+  { operatorQq, operatorId }: { operatorQq: string; operatorId: string },
+  txt: [string | null, Record<string, string>] | null
+) {
   const { fileId, role, sourcePath, operatorGithub, baseRevision } = opts
   const key = role === 'tr' ? 'translation' : 'proofread'
-  const outputPath = completionPath(sourcePath, fileId, role)
   const stamped = stampTranslator(opts.contentB64, opts.translatorDisplay)
   const files: WorkFile[] = []
-  const txtRequest = role === 'pr' ? Promise.all([fetchRawTxt(fileId), fetchNameDict()]) : null
-  const head = await readBranchHead(wrapper, workTarget)
-  // 旧稿、版本和提交父节点必须属于同一次提交，避免查完版本后分支已推进。
-  const [record, old, { operatorQq, operatorId }, txt] = await Promise.all([
-    fetchRecordForWrite(wrapper, fileId, head.sha),
-    wrapper.getContent(WORK_OWNER, WORK_REPO, head.sha, outputPath).catch((error: any) => {
-      if (error?.response?.status === 404) return null
-      throw error
-    }),
-    resolveOperator(wrapper, operatorGithub, head.sha),
-    txtRequest,
-  ])
   checkRevision(role, baseRevision, Number(record[key]?.revision || 0))
 
   // 草稿已晋升为正式稿，同一提交里删掉，避免下次打开又恢复出旧内容
@@ -1043,7 +1145,11 @@ export async function completeStage(
         sha: old.sha,
       })
   }
-  files.push({ path: outputPath, content: stamped, sha: unchanged ? old.sha : undefined })
+  files.push({
+    path: outputPath,
+    content: stamped,
+    sha: unchanged ? old?.sha : undefined,
+  })
 
   // 协议第 7 节：内容与现有正式稿完全相同且已完成 → 幂等成功，不增加版本。
   // 仍然写记录（操作者可能变了，例如重做），只是 revision 保持不动。
@@ -1082,18 +1188,7 @@ export async function completeStage(
     }
   }
 
-  files.push({
-    path: `records/${fileId}.json`,
-    content: utf8ToBase64(JSON.stringify(record, null, 2) + '\n'),
-  })
-
-  const commitSha = await commitWorkFiles(
-    wrapper,
-    files,
-    `${TRACK_LABEL[role]}完成 ${fileId}`,
-    head
-  )
-  return { directProofread, commitSha }
+  return { directProofread, files, record }
 }
 
 export function validateRowsHtmlTags(
@@ -1262,8 +1357,17 @@ export function isArchivedIssue(i: any): boolean {
   return issueLabelNames(i).includes(ARCHIVED_LABEL)
 }
 
-export async function archiveIssue(wrapper: any, issueNumber: number) {
+export async function archiveIssue(
+  wrapper: any,
+  issueNumber: number,
+  expectedTitle?: string,
+  checkCurrent?: () => void
+) {
   const issue = await wrapper.getIssue(WORK_OWNER, WORK_REPO, issueNumber)
+  if (expectedTitle && issue.title !== expectedTitle)
+    throw new Error('工单标题已变化，请刷新核对')
+  if (isArchivedIssue(issue) && issue.state === 'closed') return
+  checkCurrent?.()
   const labels = [...new Set([...issueLabelNames(issue), ARCHIVED_LABEL])]
   await wrapper.updateIssue(WORK_OWNER, WORK_REPO, issueNumber, {
     labels,
@@ -1334,104 +1438,114 @@ export async function createWorkIssue(
   return issue
 }
 
-// 改译者时同步成品 CSV 的署名行；文件不存在或内容没变就跳过，不产生空提交
-export async function restampTranslator(
-  wrapper: any,
-  doc: Pick<DocTask, 'title' | 'translatedPath' | 'proofreadPath'>,
-  translator: string
-): Promise<number> {
-  let changed = 0
-  for (const path of [doc.translatedPath, doc.proofreadPath]) {
-    if (!path) continue
-    try {
-      const file = await wrapper.getContent(
-        WORK_OWNER,
-        WORK_REPO,
-        WORK_BRANCH,
-        path,
-        true
-      )
-      const current = (file.content as string).replace(/\n/g, '')
-      const next = stampTranslator(current, translator)
-      if (next === current) continue
-      await wrapper.updateContent(
-        WORK_OWNER,
-        WORK_REPO,
-        WORK_BRANCH,
-        path,
-        `更新译者署名 ${doc.title}`,
-        next
-      )
-      changed += 1
-    } catch {
-      // 该阶段成品还不存在，跳过
-    }
-  }
-  return changed
-}
-
-export async function updateTracks(
-  wrapper: any,
-  issueNumber: number,
-  tr: Track,
-  pr: Track,
-  translator = ''
-) {
-  const issue = await wrapper.getIssue(WORK_OWNER, WORK_REPO, issueNumber)
-  const before = parseTrack(issue.body, 'tr').user
+// 只计算要同步的工单字段。两份成品署名和记录统一由批量保存提交。
+export function issueTrackChanges(issue: any, tr: Track, pr: Track) {
   let body = setTrackInBody(issue.body, 'tr', tr)
   body = setTrackInBody(body, 'pr', pr)
   const done = tr.state === '完成' && pr.state === '完成'
-  const archived = issueLabelNames(issue).includes(ARCHIVED_LABEL)
-  await wrapper.updateIssue(WORK_OWNER, WORK_REPO, issueNumber, {
-    body,
-    assignees: assigneesOf(tr, pr),
-    state: archived ? issue.state : done ? 'closed' : 'open',
-  })
-  // 译者换人了才回写成品署名行
-  if (translator && tr.user !== before)
-    await restampTranslator(wrapper, docFromIssue(issue), translator)
+  const state = isArchivedIssue(issue) ? issue.state : done ? 'closed' : 'open'
+  const assignees = assigneesOf(tr, pr)
+  const current = (issue.assignees || []).map((a: any) =>
+    String(a.login || a).toLowerCase()
+  )
+  if (
+    body === issue.body &&
+    state === issue.state &&
+    current.length === assignees.length &&
+    assignees.every((name) => current.includes(name.toLowerCase()))
+  )
+    return null
+  return { body, state, assignees }
 }
 
 function canClaim(issue: any, key: TrackKey) {
   const track = parseTrack(issue.body, key)
-  return issue.state === 'open' && !isArchivedIssue(issue) &&
-    track.state === '待认领' && !track.user
+  return (
+    issue.state === 'open' &&
+    !isArchivedIssue(issue) &&
+    track.state === '待认领' &&
+    !track.user
+  )
 }
 
-// 单条和批量认领共用。写记录时沿用读取时的文件版本，不拿更新后的版本强行覆盖。
+// 单条和批量认领都先核对最新工单和记录。仅工单同步失败时重试，不重复写记录。
+export async function prepareClaim(
+  wrapper: any,
+  doc: Pick<DocTask, 'number' | 'title'>,
+  key: TrackKey,
+  username: string,
+  ref: string
+) {
+  const [issue, { record, sha }] = await Promise.all([
+    wrapper.getIssue(WORK_OWNER, WORK_REPO, doc.number),
+    readRecord(wrapper, doc.title, ref),
+  ])
+  if (issue.title !== doc.title || !canClaim(issue, key)) return null
+  const track = record[key === 'tr' ? 'translation' : 'proofread']
+  const mine =
+    track?.state === '进行中' && sameWorkUser(track.operator_github, username)
+  if (track?.state && track.state !== '待认领' && !mine) return null
+  if (!mine) {
+    const member = findWorkUser(username)
+    applyRecordTrack(record, {
+      role: key,
+      state: '进行中',
+      directMachine: false,
+      artifactPath: '',
+      operatorGithub: username,
+      operatorId: member?.[0] || username,
+      operatorQq: member?.[1].qq || '',
+    })
+  }
+  return { record, sha, needsWrite: !mine }
+}
+
+export async function finishClaim(
+  wrapper: any,
+  doc: Pick<DocTask, 'number' | 'title'>,
+  key: TrackKey,
+  username: string,
+  checkCurrent?: () => void
+): Promise<DocTask | null> {
+  // 重读最新工单，避免覆盖另一轨刚发生的变动。
+  const current = await wrapper.getIssue(WORK_OWNER, WORK_REPO, doc.number)
+  if (current.title !== doc.title) return null
+  if (!canClaim(current, key)) {
+    const updated = parseTrack(current.body, key)
+    return current.state === 'open' &&
+      !isArchivedIssue(current) &&
+      updated.state === '进行中' &&
+      sameWorkUser(updated.user, username)
+      ? docFromIssue(current)
+      : null
+  }
+  checkCurrent?.()
+  const track: Track = { user: username, state: '进行中' }
+  const saved = await writeTrack(wrapper, doc.number, current, key, track)
+  return docFromIssue({
+    ...current,
+    ...saved,
+    body: setTrackInBody(current.body, key, track),
+  })
+}
+
 export async function claimWorkTrack(
   wrapper: any,
   doc: Pick<DocTask, 'number' | 'title'>,
   key: TrackKey,
   username: string
 ): Promise<boolean> {
-  const [issue, { record, sha }] = await Promise.all([
-    wrapper.getIssue(WORK_OWNER, WORK_REPO, doc.number),
-    readRecord(wrapper, doc.title, WORK_BRANCH),
-  ])
-  if (issue.title !== doc.title || !canClaim(issue, key)) return false
-  const track = record[key === 'tr' ? 'translation' : 'proofread']
-  const mine = track?.state === '进行中' && sameWorkUser(track.operator_github, username)
-  if (track?.state && track.state !== '待认领' && !mine) return false
-  if (!mine) {
-    const member = findWorkUser(username)
-    applyRecordTrack(record, {
-      role: key, state: '进行中', directMachine: false, artifactPath: '',
-      operatorGithub: username, operatorId: member?.[0] || username,
-      operatorQq: member?.[1].qq || '',
-    })
-    await putRecord(wrapper, doc.title, record, sha, `${TRACK_LABEL[key]}进行中记录 ${doc.title}`)
-  }
-  // 重读最新工单，避免覆盖另一轨刚发生的变动。上次只写成记录时也能重试。
-  const current = await wrapper.getIssue(WORK_OWNER, WORK_REPO, doc.number)
-  if (!canClaim(current, key)) {
-    const updated = parseTrack(current.body, key)
-    return current.state === 'open' && !isArchivedIssue(current) &&
-      updated.state === '进行中' && sameWorkUser(updated.user, username)
-  }
-  await writeTrack(wrapper, doc.number, current, key, { user: username, state: '进行中' })
-  return true
+  const plan = await prepareClaim(wrapper, doc, key, username, WORK_BRANCH)
+  if (!plan) return false
+  if (plan.needsWrite)
+    await putRecord(
+      wrapper,
+      doc.title,
+      plan.record,
+      plan.sha,
+      `${TRACK_LABEL[key]}进行中记录 ${doc.title}`
+    )
+  return !!(await finishClaim(wrapper, doc, key, username))
 }
 
 // 统一的轨道更新：拉最新 body → 改指定轨 → 回写 body + 同步 assignees（两轨全完成则关 issue）
@@ -1457,7 +1571,7 @@ async function writeTrack(
   const tr = key === 'tr' ? track : parseTrack(body, 'tr')
   const pr = key === 'pr' ? track : parseTrack(body, 'pr')
   const done = tr.state === '完成' && pr.state === '完成'
-  await wrapper.updateIssue(WORK_OWNER, WORK_REPO, issueNumber, {
+  return wrapper.updateIssue(WORK_OWNER, WORK_REPO, issueNumber, {
     body,
     assignees: assigneesOf(tr, pr),
     state: isArchivedIssue(issue) || done ? 'closed' : 'open',

@@ -111,11 +111,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onActivated, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NAlert, NButton, NEmpty, NSelect, NTag } from 'naive-ui'
 import PushHeader from '../translate/push/PushHeader.vue'
 import DocFilters from './DocFilters.vue'
+import { useDocumentRefresh } from './useDocumentPage'
 import { store } from '../../store'
 import { displayUser, loadUsers } from '../../helper/users'
 import {
@@ -255,10 +256,21 @@ async function refresh() {
   }
 }
 
+const active = useDocumentRefresh(
+  () => store.octokitWrapper,
+  () => {
+    refreshSeq++
+    loading.value = false
+    docs.value = []
+    archived.value.clear()
+  },
+  refresh
+)
+
 // 即使刷新前后条数相同，也要为新文件补时间。切换成员或刷新时丢弃旧请求。
-watch([myDocs, loading], async ([rows, busy], _, onCleanup) => {
+watch([myDocs, loading, active], async ([rows, busy, visible], _, onCleanup) => {
   const wrapper = store.octokitWrapper
-  if (!wrapper?.userMeta || busy) return
+  if (!wrapper?.userMeta || !visible || busy) return
   const pending = rows.filter((d) => d.sourceCommitTime === undefined)
   if (!pending.length) return
   let stale = false
@@ -273,20 +285,6 @@ watch([myDocs, loading], async ([rows, busy], _, onCleanup) => {
   }
 })
 
-watch(
-  [() => store.octokitWrapper, () => store.octokitWrapper?.userMeta?.username],
-  () => {
-    refreshSeq++
-    loading.value = false
-    docs.value = []
-    archived.value.clear()
-    refresh()
-  },
-  { immediate: true }
-)
-onActivated(() => {
-  if (store.octokitWrapper?.userMeta && !docs.value.length) refresh()
-})
 </script>
 
 <script lang="ts">

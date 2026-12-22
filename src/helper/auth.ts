@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { mapConcurrent } from './concurrent'
 import { commitTextFiles, type WorkFile, type BranchHead } from './work-git'
 import { RequestInterface } from '@octokit/types'
 // @ts-ignore
@@ -316,10 +317,9 @@ class OctokitWrapper {
       labels?: string
     } = {}
   ) {
-    const out = []
     const cb = Date.now()
-    for (let page = 1; ; page++) {
-      const { data } = await this.request('GET /repos/{owner}/{repo}/issues', {
+    const readPage = (page: number) =>
+      this.request('GET /repos/{owner}/{repo}/issues', {
         owner,
         repo,
         state: 'open',
@@ -329,9 +329,36 @@ class OctokitWrapper {
         ...params,
         headers: this.headers,
       })
-      out.push(...data)
-      if (data.length < 100) return out
+    const first = await readPage(1)
+    if (first.data.length < 100) return first.data
+
+    // 只从 Link 提取末页页码。所有请求仍走同一个代理，保留筛选和刷新参数。
+    const byNumber = new Map(first.data.map((issue) => [issue.number, issue]))
+    let page = 1
+    let link = first.headers?.link
+    let last = 0
+    while (true) {
+      const match = link?.match(
+        /<[^>]*[?&]page=(\d+)(?:&[^>]*)?>\s*;\s*rel="last"/i
+      )
+      if (match) last = Number(match[1])
+      const next = !!link && /rel="next"/i.test(link)
+      if (last <= page && !next && (link || last === page)) break
+      // 某些代理没有透出 Link。此时两页一组，第一张不足 100 条的就是末页。
+      const count = last > page ? last - page : 2
+      const numbers = Array.from({ length: count }, (_, i) => page + i + 1)
+      const results = await mapConcurrent(numbers, 4, readPage)
+      const before = byNumber.size
+      for (const result of results) {
+        // 多页读取期间有新增工单时，相邻页可能出现同一个编号。
+        for (const issue of result.data) byNumber.set(issue.number, issue)
+        if (result.data.length < 100) return [...byNumber.values()]
+        page++
+        link = result.headers?.link
+      }
+      if (byNumber.size === before) throw new Error('工单分页重复，请刷新后重试')
     }
+    return [...byNumber.values()]
   }
 
   // 带 _cb 破代理缓存：body 里的轨道状态决定编辑器能不能编辑、译者是谁，

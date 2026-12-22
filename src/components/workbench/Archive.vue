@@ -6,7 +6,11 @@
     </div>
     <template v-else>
       <div class="toolbar">
-        <n-button size="small" :loading="loading" @click="refresh"
+        <n-button
+          size="small"
+          :loading="loading"
+          :disabled="!!busy.size"
+          @click="refresh"
           >刷新</n-button
         >
       </div>
@@ -23,7 +27,8 @@
           <n-button
             size="tiny"
             type="success"
-            :loading="busy === d.number"
+            :loading="busy.has(d.number)"
+            :disabled="loading || busy.has(d.number)"
             @click="restore(d)"
           >
             恢复
@@ -39,10 +44,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onActivated, onMounted, watch } from 'vue'
+import { ref } from 'vue'
 import { NButton, NTag, NEmpty, NAlert } from 'naive-ui'
 import PushHeader from '../translate/push/PushHeader.vue'
 import DocFilters from './DocFilters.vue'
+import { useDocumentRefresh } from './useDocumentPage'
 import { store } from '../../store'
 import { displayUser, loadUsers } from '../../helper/users'
 import {
@@ -58,7 +64,7 @@ import {
 } from '../../helper/workflow'
 
 const loading = ref(false)
-const busy = ref<number | null>(null)
+const busy = ref(new Set<number>())
 const error = ref('')
 const rows = ref<DocTask[]>([])
 
@@ -67,56 +73,55 @@ function trackText(t: Track) {
 }
 
 async function refresh() {
-  if (!store.octokitWrapper) return
-  if (loading.value) return
+  const wrapper = store.octokitWrapper
+  if (!wrapper?.userMeta || loading.value || busy.value.size) return
+  const current = busy.value
   loading.value = true
   error.value = ''
   try {
-    await loadUsers(store.octokitWrapper)
-    const issues = await store.octokitWrapper.listIssues(
-      WORK_OWNER,
-      WORK_REPO,
-      {
-        state: 'closed',
-      }
-    )
-    rows.value = (issues as any[])
+    const [, issues] = await Promise.all([
+      loadUsers(wrapper),
+      wrapper.listIssues(WORK_OWNER, WORK_REPO, { state: 'closed' }),
+    ])
+    if (current !== busy.value) return
+    const loaded = (issues as any[])
       .filter((i) => !i.pull_request && isArchivedIssue(i))
       .map(docFromIssue)
-    rows.value = await fillDocSourceCommitTimes(
-      store.octokitWrapper,
-      rows.value
-    )
+    const grouped = await fillDocSourceCommitTimes(wrapper, loaded)
+    if (current === busy.value) rows.value = grouped
   } catch (e: any) {
-    error.value = `加载失败：${e?.message || e}`
+    if (current === busy.value) error.value = `加载失败：${e?.message || e}`
+  } finally {
+    if (current === busy.value) loading.value = false
   }
-  loading.value = false
 }
 
 async function restore(d: DocTask) {
-  if (!store.octokitWrapper) return
-  busy.value = d.number
+  const wrapper = store.octokitWrapper
+  const current = busy.value
+  if (!wrapper?.userMeta || loading.value || current.has(d.number)) return
+  current.add(d.number)
   try {
-    await restoreIssue(store.octokitWrapper, d.number)
-    await refresh()
+    await restoreIssue(wrapper, d.number)
+    if (current === busy.value)
+      rows.value = rows.value.filter((r) => r.number !== d.number)
   } catch (e: any) {
-    alert(`恢复失败：${e?.message || e}`)
+    if (current === busy.value) alert(`${d.title} 恢复失败：${e?.message || e}`)
+  } finally {
+    current.delete(d.number)
   }
-  busy.value = null
 }
 
-watch(
-  () => store.octokitWrapper?.userMeta?.username,
-  (u) => {
-    if (u) refresh()
-  }
+useDocumentRefresh(
+  () => store.octokitWrapper,
+  () => {
+    rows.value = []
+    busy.value = new Set()
+    loading.value = false
+    error.value = ''
+  },
+  refresh
 )
-onMounted(() => {
-  if (store.octokitWrapper?.userMeta) refresh()
-})
-onActivated(() => {
-  if (store.octokitWrapper?.userMeta) refresh()
-})
 </script>
 
 <script lang="ts">
