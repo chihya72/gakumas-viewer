@@ -390,4 +390,37 @@ for (const role of ['pr', 'tr']) {
   docs[0].sourceCommitTime = '2020-01-01'
   await assert.rejects(saveSourceTimes(wrapper, docs), SyntaxError)
 }
+{
+  const { readNames, saveName, nameValue } = mod.exports
+  let file
+  let writes = 0
+  const wrapper = {
+    async getContent(owner, repo, branch, path, fresh) {
+      assert.deepEqual({ owner, repo, branch }, workTarget)
+      assert.equal(path, 'name_dictionary.json')
+      assert.equal(fresh, true)
+      if (!file) throw { status: 404 }
+      return file
+    },
+    async request(method, params) {
+      assert.match(method, /^PUT /)
+      assert.equal(params.path, 'name_dictionary.json')
+      assert.equal(params.sha, file?.sha)
+      file = { sha: String(++writes), content: params.content }
+    },
+  }
+  const seed = (await readNames(wrapper)).names
+  assert.equal(seed['ことね'], '琴音')
+  assert.equal(nameValue(seed, 'constructor'), undefined)
+  await saveName(wrapper, '新しい人', undefined, ' 新人物 ')
+  const updated = await saveName(wrapper, 'ことね', '琴音', '琴音酱')
+  assert.deepEqual(updated, { ...seed, 新しい人: '新人物', ことね: '琴音酱' })
+  assert.deepEqual((await readNames(wrapper)).names, updated)
+  await assert.rejects(saveName(wrapper, 'ことね', '琴音', '别名'), /已变更/)
+  await assert.rejects(saveName(wrapper, '新しい人', undefined, '别名'), /已变更/)
+  await assert.rejects(saveName(wrapper, '人', undefined, '  '), /不能为空/)
+  file.content = encode('{"name":42}')
+  await assert.rejects(saveName(wrapper, '人', undefined, '人'), /格式错误/)
+  assert.equal(writes, 2)
+}
 console.log('Batch checks passed.')

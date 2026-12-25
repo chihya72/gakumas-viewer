@@ -292,7 +292,10 @@ const completing = ref(false)
 const importing = ref(false)
 const busy = computed(
   () =>
-    savingDraft.value || completing.value || importing.value || !!translationProgress.value
+    savingDraft.value ||
+    completing.value ||
+    importing.value ||
+    !!translationProgress.value
 )
 async function onSaveDraft() {
   if (busy.value || !workStatusLoaded.value || store.readOnly) return
@@ -616,7 +619,9 @@ async function translateCommunication(
     })
     if (!isCurrent()) return
     if (errors.length) {
-      alert(`有 ${errors.length} 批预翻译失败。${errors.slice(0, 5).join('\n')}`)
+      alert(
+        `有 ${errors.length} 批预翻译失败。${errors.slice(0, 5).join('\n')}`
+      )
       return
     }
     if (saveOnCompletion) editor.saveCsvToLocalstorage()
@@ -875,6 +880,7 @@ const currentDialogueCount = computed(() => {
   <!-- event from chapter change -->
   <Communication
     ref="communication"
+    :edit-names="isWorkFile && workStatusLoaded && !store.readOnly"
     :csv-url="csvUrl"
     @load-data="
       (jsonUrl) => {

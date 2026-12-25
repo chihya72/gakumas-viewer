@@ -2,6 +2,7 @@
 
 <template>
   <div class="container">
+    <NameEditor ref="editor" :editable="editNames" @loaded="names = $event" />
     <div v-if="isLoading" class="loading">
       <n-spin size="large"></n-spin>
     </div>
@@ -100,9 +101,12 @@
         ref="lines"
         :index="index"
         :name="item.name"
+        :translated-name="names ? nameValue(names, item.name) : undefined"
+        :edit-names="editNames && !!names"
         :text="item.text"
         :trans="item.trans"
         :base="jsonUrl.split('.')[0]"
+        @edit-name="editor?.open(item.name)"
         @save="saveCsvToLocalstorage"
       />
       <TranslatorLine
@@ -118,7 +122,9 @@
 </template>
 
 <script lang="ts">
-import { defineComponent, nextTick, h } from 'vue'
+import { defineComponent, nextTick, h, ref } from 'vue'
+import NameEditor from './NameEditor.vue'
+import { nameValue } from '../../helper/workflow'
 import { NButton, NSpin, NButtonGroup, NIcon, useNotification } from 'naive-ui'
 import { Document } from '@vicons/carbon'
 
@@ -152,6 +158,7 @@ export default defineComponent({
   // define the "DialogueLine" component as a child component
   components: {
     DialogueLine,
+    NameEditor,
     EventIframe,
     TranslatorLine,
     NButton,
@@ -161,9 +168,13 @@ export default defineComponent({
     Document,
     IndexModal,
   },
+  props: { editNames: Boolean },
   setup() {
     const notification = useNotification()
     return {
+      editor: ref<InstanceType<typeof NameEditor>>(),
+      names: ref<Record<string, string>>(),
+      nameValue,
       getNotification() {
         return notification
       },

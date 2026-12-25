@@ -9,7 +9,17 @@
     <!-- the "text-container" element contains the name, text, and translation -->
     <div class="text-container">
       <div v-if="name" class="name">
-        {{ name }}
+        <span :title="name">{{ translatedName || name }}</span>
+        <n-button
+          v-if="editNames && !readOnly && name.trim()"
+          text
+          size="tiny"
+          type="primary"
+          :title="name"
+          @click.stop="$emit('edit-name')"
+        >
+          {{ translatedName === undefined ? '添加译名' : '编辑译名' }}
+        </n-button>
         <AudioLabel :id="id" :base="base"></AudioLabel>
       </div>
       <div
@@ -125,6 +135,8 @@ export default defineComponent({
     AiStatusComplete,
   },
   props: {
+    translatedName: { type: String, default: undefined },
+    editNames: Boolean,
     index: {
       type: Number,
       required: true,
@@ -307,6 +319,10 @@ export default defineComponent({
 
 /* add styles for the text elements */
 .line > .text-container > .name {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  flex-wrap: wrap;
   font-size: 0.8em;
   padding-top: 10px;
 }

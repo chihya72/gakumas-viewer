@@ -12,6 +12,7 @@ import { extractInfoFromCsvText, setCsvTranslator } from './csv'
 import { storyKind } from './document-filter'
 import { readBranchHead, type WorkFile, type BranchHead } from './work-git'
 import { mapConcurrent } from './concurrent'
+import initialNames from '../../name_dictionary.json'
 
 export const WORK_OWNER = import.meta.env.VITE_WORK_OWNER || 'chihya72'
 export const WORK_REPO =
@@ -632,13 +633,7 @@ export async function pushContentToWorkPath(
 
 // ===== 网页端产物下载：成品 CSV / 纯中文 txt =====
 
-// 预翻译仓库(=Gakumas-Auto-Translate)的 owner/repo/branch，人名字典在其根目录
-const preDirMatch = (
-  (import.meta.env.VITE_PRETRANSLATION_DIR as string) || ''
-).match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)/)
-const DICT_URL = preDirMatch
-  ? `https://raw.githubusercontent.com/${preDirMatch[1]}/${preDirMatch[2]}/${preDirMatch[3]}/name_dictionary.json`
-  : ''
+const dictionaryPath = 'name_dictionary.json'
 
 export function workRawUrl(relPath: string, version = ''): string {
   const query = version ? `?v=${encodeURIComponent(version)}` : ''
@@ -1245,9 +1240,7 @@ export function buildChineseTxt(
   content = content.replace(
     /(^|\s)(name=[ \t]*)([^\s\]]+)/g,
     (_match, space: string, prefix: string, name: string) => {
-      const translated = Object.prototype.hasOwnProperty.call(nameDict, name)
-        ? nameDict[name]
-        : name
+      const translated = nameValue(nameDict, name)
       return space + prefix + (translated || name)
     }
   )
@@ -1256,15 +1249,82 @@ export function buildChineseTxt(
   return content
 }
 
-export async function fetchNameDict(): Promise<Record<string, string>> {
-  if (!DICT_URL) return {}
-  try {
-    const r = await fetch(`${DICT_URL}?t=${Date.now()}`)
-    if (!r.ok) return {}
-    return await r.json()
-  } catch {
-    return {}
+function checkedNames(value: unknown): Record<string, string> {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.values(value).some((v) => typeof v !== 'string')
+  ) {
+    throw new Error('人名词典格式错误，无法读取')
   }
+  return value as Record<string, string>
+}
+
+export function nameValue(names: Record<string, string>, key: string) {
+  return Object.prototype.hasOwnProperty.call(names, key)
+    ? names[key]
+    : undefined
+}
+
+export async function fetchNameDict(): Promise<Record<string, string>> {
+  try {
+    const r = await fetch(workRawUrl(dictionaryPath, String(Date.now())))
+    if (r.ok) return checkedNames(await r.json())
+  } catch {
+    // Offline exports can still use the bundled dictionary.
+  }
+  return initialNames
+}
+
+export async function readNames(wrapper: any) {
+  let file
+  try {
+    file = await wrapper.getContent(
+      WORK_OWNER,
+      WORK_REPO,
+      WORK_BRANCH,
+      dictionaryPath,
+      true
+    )
+  } catch (e: any) {
+    if ((e.status ?? e.response?.status) === 404) {
+      return { names: initialNames as Record<string, string>, sha: undefined }
+    }
+    throw e
+  }
+  if (!file.sha || !file.content) throw new Error('未能读取完整人名词典')
+  const names = checkedNames(JSON.parse(base64ToUtf8(file.content)))
+  return { names, sha: file.sha }
+}
+
+export async function saveName(
+  wrapper: any,
+  key: string,
+  previous: string | undefined,
+  input: string
+) {
+  const value = input.trim()
+  if (!key.trim() || !value) throw new Error('人名不能为空')
+  const { names, sha } = await readNames(wrapper)
+  const current = nameValue(names, key)
+  if (current === value) return names
+  if (current !== previous) {
+    throw new Error(
+      `该词条已变更（当前译名：${current ?? '未收录'}），请刷新后重新编辑`
+    )
+  }
+  const updated = { ...names, [key]: value }
+  // Bind the write to the file we merged. Retrying with a newer SHA alone loses edits.
+  await wrapper.request('PUT /repos/{owner}/{repo}/contents/{path}', {
+    ...workTarget,
+    path: dictionaryPath,
+    sha,
+    headers: wrapper.headers,
+    message: `人名词典：${key} → ${value}`,
+    content: utf8ToBase64(JSON.stringify(updated, null, 4) + '\n'),
+  })
+  return updated
 }
 
 // 我在本篇的当前状态：担任哪一轨、是否被"翻译未完成"挡住校对编辑
