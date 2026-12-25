@@ -409,6 +409,7 @@ for (const role of ['pr', 'tr']) {
       file = { sha: String(++writes), content: params.content }
     },
   }
+  await assert.rejects(readNames(wrapper, false), { status: 404 })
   const seed = (await readNames(wrapper)).names
   assert.equal(seed['ことね'], '琴音')
   assert.equal(nameValue(seed, 'constructor'), undefined)
@@ -416,6 +417,14 @@ for (const role of ['pr', 'tr']) {
   const updated = await saveName(wrapper, 'ことね', '琴音', '琴音酱')
   assert.deepEqual(updated, { ...seed, 新しい人: '新人物', ことね: '琴音酱' })
   assert.deepEqual((await readNames(wrapper)).names, updated)
+  const raw = '[message text=はい name=ことね]\n[message text=はい name=新しい人]'
+  const proof = 'id,name,text,trans\n0000000000000,ことね,はい,好的\n0000000000000,新しい人,はい,是\ninfo,x.txt,,'
+  const { buildCompletedTxt } = mod.exports
+  assert.equal(
+    buildCompletedTxt(raw, proof, (await readNames(wrapper, false)).names),
+    '[message text=好的 name=琴音酱]\n[message text=是 name=新人物]'
+  )
+  assert.throws(() => buildCompletedTxt(raw, proof.replace('好的', ''), updated), /缺少校对译文/)
   await assert.rejects(saveName(wrapper, 'ことね', '琴音', '别名'), /已变更/)
   await assert.rejects(saveName(wrapper, '新しい人', undefined, '别名'), /已变更/)
   await assert.rejects(saveName(wrapper, '人', undefined, '  '), /不能为空/)

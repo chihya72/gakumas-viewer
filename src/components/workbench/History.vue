@@ -81,7 +81,9 @@
               · {{ formatGmt8(d.prCsvTime) }}</template
             ></span
           >
-          <n-button size="tiny" @click="downloadOne(d, 'csv')">下载CSV</n-button>
+          <n-button size="tiny" @click="downloadOne(d, 'csv')"
+            >下载CSV</n-button
+          >
           <n-button size="tiny" @click="downloadOne(d, 'txt')"
             >下载TXT</n-button
           >
@@ -110,17 +112,17 @@ import PushHeader from '../translate/push/PushHeader.vue'
 import DocFilters from './DocFilters.vue'
 import { useDocumentPage, useDocumentRefresh } from './useDocumentPage'
 import { store } from '../../store'
-import { extractInfoFromCsvText } from '../../helper/csv'
 import { mapConcurrent } from '../../helper/concurrent'
 import { zipTextFiles, type TextDownload } from '../../helper/download-zip'
 import { displayUser, loadUsers } from '../../helper/users'
 import {
   WORK_OWNER,
   WORK_REPO,
-  buildChineseTxt,
+  buildCompletedTxt,
   docFromIssue,
   editorUrlForPath,
-  fetchNameDict,
+  readNames,
+  readCompletedCsv,
   fetchRawTxt,
   fillDocSourceCommitTimes,
   fillDocStageCommitTimes,
@@ -193,23 +195,22 @@ async function refresh() {
 async function downloadFile(
   wrapper: NonNullable<typeof store.octokitWrapper>,
   d: DocTask,
-  dictRequest?: ReturnType<typeof fetchNameDict>
+  names?: Record<string, string>
 ): Promise<TextDownload> {
-  const csv = readWorkFile(wrapper, d.proofreadPath)
-  if (!dictRequest) {
-    const text = await csv
+  if (!names) {
+    const text = await readWorkFile(wrapper, d.proofreadPath)
     if (text === null) throw new Error('无法读取校对 CSV')
     return { name: `${d.title}_校对.csv`, text }
   }
-  const [rawTxt, csvText, dict] = await Promise.all([
+  const [rawTxt, csvText] = await Promise.all([
     fetchRawTxt(d.title),
-    csv,
-    dictRequest,
+    readCompletedCsv(wrapper, d.proofreadPath),
   ])
-  if (rawTxt === null || csvText === null)
-    throw new Error('无法读取原始 TXT 或校对 CSV')
-  const { data } = extractInfoFromCsvText(csvText)
-  return { name: `${d.title}.txt`, text: buildChineseTxt(rawTxt, data, dict) }
+  if (rawTxt === null) throw new Error('无法读取原始 TXT')
+  return {
+    name: `${d.title}.txt`,
+    text: buildCompletedTxt(rawTxt, csvText, names),
+  }
 }
 
 function saveDownload(file: TextDownload, kind: DownloadKind) {
@@ -227,7 +228,7 @@ async function downloadOne(d: DocTask, kind: DownloadKind) {
     const file = await downloadFile(
       wrapper,
       d,
-      kind === 'txt' ? fetchNameDict() : undefined
+      kind === 'txt' ? (await readNames(wrapper, false)).names : undefined
     )
     if (wrapper === store.octokitWrapper) saveDownload(file, kind)
   } catch (e: any) {
@@ -240,14 +241,21 @@ async function batchDownload(kind: DownloadKind) {
   const wrapper = store.octokitWrapper
   const account = wrapper?.userMeta?.username
   const targets = picked.value
-  if (!wrapper || !account || !targets.length || batching.value || loading.value)
+  if (
+    !wrapper ||
+    !account ||
+    !targets.length ||
+    batching.value ||
+    loading.value
+  )
     return
   const isCurrent = () =>
     wrapper === store.octokitWrapper && wrapper.userMeta?.username === account
   batching.value = kind
   batchProgress.value = `正在准备 0 / ${targets.length}`
   try {
-    const dict = kind === 'txt' ? fetchNameDict() : undefined
+    const dict =
+      kind === 'txt' ? (await readNames(wrapper, false)).names : undefined
     const fails = new Map<number, string>()
     let count = 0
     const results = await mapConcurrent(targets, 5, async (d) => {
@@ -322,7 +330,10 @@ export default {
 }
 .row {
   display: grid;
-  grid-template-columns: 28px 112px minmax(196px, 1fr) 190px 190px repeat(4, 82px);
+  grid-template-columns: 28px 112px minmax(196px, 1fr) 190px 190px repeat(
+      4,
+      82px
+    );
   gap: 10px;
   align-items: center;
   padding: 10px 0;

@@ -1236,6 +1236,14 @@ export function buildChineseTxt(
       )
     }
   }
+  return finishChineseTxt(rawTxt, content, nameDict)
+}
+
+function finishChineseTxt(
+  rawTxt: string,
+  content: string,
+  nameDict: Record<string, string>
+) {
   // 完整读取 name 属性后一次查表，不依赖 CSV 行顺序，也不重复翻译替换结果。
   content = content.replace(
     /(^|\s)(name=[ \t]*)([^\s\]]+)/g,
@@ -1247,6 +1255,54 @@ export function buildChineseTxt(
   const textErrors = validateTextHtmlTags(rawTxt, content)
   if (textErrors.length) throw new Error(textErrors.join('\n'))
   return content
+}
+
+// 已完成页的整篇校对稿按剧情顺序保存。相同原文可能有不同译文，不能全局替换。
+export function buildCompletedTxt(
+  rawTxt: string,
+  csv: string,
+  names: Record<string, string>
+) {
+  const { data } = extractInfoFromCsvText(csv)
+  const errors = validateRowsHtmlTags(data)
+  if (errors.length) throw new Error(errors.slice(0, 5).join('\n'))
+  let index = 0
+  const content = rawTxt.replace(
+    /(\[(?:message text|title title|choice text|narration text)=)([^\r\n]*?)(?= [a-zA-Z]\w*=|(?<!\\)\])/g,
+    (match, prefix: string, original: string, offset: number) => {
+      const row = data[index++]
+      if (!row?.trans?.trim())
+        throw new Error('缺少校对译文，第 ' + index + ' 条')
+      // 部分历史稿改过原文中的称呼，允许同一说话人的对应行使用校对稿。
+      if (original !== row.text) {
+        const speaker = rawTxt
+          .slice(offset + match.length)
+          .match(/^ name=([^\s\]]+)/)?.[1]
+        if (!speaker || speaker !== row.name)
+          throw new Error('原文与校对稿不匹配，第 ' + index + ' 条')
+      }
+      return prefix + row.trans
+    }
+  )
+  if (!index || index !== data.length) throw new Error('原文与校对稿条数不一致')
+  return finishChineseTxt(rawTxt, content, names)
+}
+
+export async function readCompletedCsv(wrapper: any, path: string) {
+  const file = await wrapper.getContent(
+    WORK_OWNER,
+    WORK_REPO,
+    WORK_BRANCH,
+    path,
+    true
+  )
+  const bytes = Uint8Array.from(atob(file.content), (c) => c.charCodeAt(0))
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    // 旧版 Windows 校对稿中有 GBK 文件。仅在生成 TXT 时转码。
+    return new TextDecoder('gbk', { fatal: true }).decode(bytes)
+  }
 }
 
 function checkedNames(value: unknown): Record<string, string> {
@@ -1277,7 +1333,7 @@ export async function fetchNameDict(): Promise<Record<string, string>> {
   return initialNames
 }
 
-export async function readNames(wrapper: any) {
+export async function readNames(wrapper: any, allowInitial = true) {
   let file
   try {
     file = await wrapper.getContent(
@@ -1288,7 +1344,7 @@ export async function readNames(wrapper: any) {
       true
     )
   } catch (e: any) {
-    if ((e.status ?? e.response?.status) === 404) {
+    if (allowInitial && (e.status ?? e.response?.status) === 404) {
       return { names: initialNames as Record<string, string>, sha: undefined }
     }
     throw e
